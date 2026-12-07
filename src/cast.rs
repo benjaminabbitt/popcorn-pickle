@@ -26,6 +26,10 @@ pub struct Scenario {
     pub feature: String,
     pub name: String,
     pub tags: Vec<String>,
+    /// The free text under the `Scenario:` line (its purpose, context);
+    /// empty for none. Line breaks are kept; [`crate::capture::Recorder`]
+    /// trims the block's common indentation.
+    pub description: String,
 }
 
 /// A recorded cast. Only [`crate::capture::Recorder::finish`] makes one,
@@ -36,7 +40,7 @@ pub struct Scenario {
 /// use popcorn_pickle::capture::{Outcome, Recorder, Step};
 /// use popcorn_pickle::cast::{Kind, Scenario};
 ///
-/// let scenario = Scenario { feature: "cli/a.feature".into(), name: "A run".into(), tags: vec![] };
+/// let scenario = Scenario { feature: "cli/a.feature".into(), name: "A run".into(), ..Default::default() };
 /// let steps = vec![Step { key: 1, keyword: "When".into(), text: "I run it".into() }];
 /// let mut recorder = Recorder::new(scenario.clone(), steps);
 /// recorder.exchange(1, "true", "").unwrap();
@@ -105,7 +109,7 @@ impl Cast {
 
     /// The cast as asciicast v2 text: header line, then an event per line.
     pub fn render(&self) -> String {
-        let header = json!({
+        let mut header = json!({
             "version": 2,
             "width": self.width,
             "height": self.height,
@@ -119,6 +123,11 @@ impl Cast {
                 "tags": self.scenario.tags,
             },
         });
+        // Only when there is one, so a cast without a description renders
+        // as it did before the field existed.
+        if !self.scenario.description.is_empty() {
+            header["gherkin"]["description"] = json!(self.scenario.description);
+        }
         let mut out = format!("{header}\n");
         for event in &self.events {
             let code = match event.kind {
@@ -146,6 +155,7 @@ mod tests {
                 feature: "cli/init.feature".into(),
                 name: "A second init".into(),
                 tags: vec!["cast".into()],
+                description: String::new(),
             },
             events: vec![
                 Event { time: 0.0, kind: Kind::Marker, data: "Given a project".into() },
@@ -203,6 +213,25 @@ mod tests {
         cast.events[1].data = "a\nb\u{1b}[1mc\"".into();
         let all = lines(&cast);
         assert_eq!(all[2][2], "a\nb\u{1b}[1mc\"");
+        assert_eq!(cast.render().lines().count(), 3);
+    }
+
+    #[test]
+    fn test_render_header_without_a_description_is_unchanged_byte_for_byte() {
+        let header = sample().render().lines().next().unwrap().to_string();
+        assert_eq!(
+            header,
+            r#"{"duration":0.5,"gherkin":{"feature":"cli/init.feature","scenario":"A second init","tags":["cast"]},"height":24,"title":"A second init","version":2,"width":100}"#
+        );
+    }
+
+    #[test]
+    fn test_render_header_carries_a_description_with_its_line_breaks() {
+        let mut cast = sample();
+        cast.scenario.description = "Why this matters.\n\n  - a point".into();
+        let header = &lines(&cast)[0];
+        assert_eq!(header["gherkin"]["description"], "Why this matters.\n\n  - a point");
+        assert!(cast.render().lines().next().unwrap().contains(r#""description":"Why this matters.\n\n  - a point""#));
         assert_eq!(cast.render().lines().count(), 3);
     }
 

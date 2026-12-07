@@ -128,6 +128,7 @@ impl Recorder {
             feature: redact(&self.scenario.feature),
             name: redact(&self.scenario.name),
             tags: self.scenario.tags.iter().map(|t| redact(t)).collect(),
+            description: dedent(&redact(&self.scenario.description)),
         };
         let exchanges: Vec<(usize, String, String)> = self
             .exchanges
@@ -193,6 +194,29 @@ impl Recorder {
     }
 }
 
+/// A description block as written under its `Scenario:` line: blank lines
+/// at either end dropped, the indentation its lines share removed (relative
+/// indentation kept), trailing spaces trimmed, lines joined with `\n`.
+fn dedent(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let Some(first) = lines.iter().position(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(first);
+    let lines = &lines[first..=last];
+    let indent = lines
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|l| if l.is_empty() { "" } else { &l[indent..] })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The recording's time so far, and its events.
 struct Clock {
     at: f64,
@@ -219,6 +243,7 @@ mod tests {
             feature: "cli/init.feature".into(),
             name: "A first init".into(),
             tags: vec!["cast".into()],
+            description: String::new(),
         }
     }
 
@@ -330,6 +355,7 @@ mod tests {
             feature: format!("cli/{CANARY}.feature"),
             name: format!("Login with {CANARY}"),
             tags: vec![CANARY.into()],
+            description: String::new(),
         };
         let mut r = Recorder::new(scenario, steps());
         r.secret(CANARY).unwrap();
@@ -341,6 +367,63 @@ mod tests {
         assert_eq!(cast.scenario.feature, "cli/«redacted».feature");
         assert_eq!(cast.scenario.tags, ["«redacted»"]);
         assert!(!cast.scenario.cast_path().to_string_lossy().contains("canary"));
+    }
+
+    fn described(description: &str) -> Recorder {
+        let scenario = Scenario { description: description.into(), ..scenario() };
+        let mut r = Recorder::new(scenario, steps());
+        r.exchange(11, "x", "").unwrap();
+        r
+    }
+
+    #[test]
+    fn test_the_description_is_carried_with_its_common_indentation_trimmed() {
+        let text = "\n    Why this scenario exists.\n\n    It shows:\n      - one thing\n    \n";
+        let cast = described(text).finish(Outcome::Passed).unwrap().unwrap();
+        assert_eq!(cast.scenario().description, "Why this scenario exists.\n\nIt shows:\n  - one thing");
+        let header: serde_json::Value = serde_json::from_str(cast.render().lines().next().unwrap()).unwrap();
+        assert_eq!(header["gherkin"]["description"], "Why this scenario exists.\n\nIt shows:\n  - one thing");
+    }
+
+    #[test]
+    fn test_only_spaces_and_tabs_count_as_indentation() {
+        let cast = described("  \u{3000}wide\n  narrow").finish(Outcome::Passed).unwrap().unwrap();
+        assert_eq!(cast.scenario().description, "\u{3000}wide\nnarrow");
+        // Other Unicode spaces are text: never cut, whatever their width.
+        let cast = described("\u{3000}a\n \u{3000}b").finish(Outcome::Passed).unwrap().unwrap();
+        assert_eq!(cast.scenario().description, "\u{3000}a\n \u{3000}b");
+    }
+
+    #[test]
+    fn test_an_already_flush_description_is_unchanged() {
+        let cast = described("One line.\nAnother.").finish(Outcome::Passed).unwrap().unwrap();
+        assert_eq!(cast.scenario().description, "One line.\nAnother.");
+    }
+
+    #[test]
+    fn test_no_description_leaves_the_header_without_one() {
+        let cast = described("").finish(Outcome::Passed).unwrap().unwrap();
+        assert!(!cast.render().contains("description"));
+        let blank = described("  \n \n").finish(Outcome::Passed).unwrap().unwrap();
+        assert_eq!(blank.render(), cast.render());
+    }
+
+    #[test]
+    fn test_a_secret_in_the_description_is_redacted() {
+        let mut r = described(&format!("  Logs in with\n  {CANARY} as the token."));
+        r.secret(CANARY).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(cast.scenario().description, "Logs in with\n«redacted» as the token.");
+    }
+
+    #[test]
+    fn test_an_undeclared_token_in_the_description_yields_no_cast() {
+        let r = described(&format!("Uses {TOKEN}."));
+        assert_eq!(
+            r.finish(Outcome::Passed),
+            Err(Error::SecretInCast { place: Place::Description, leak: Leak::Token("anthropic") })
+        );
     }
 
     #[test]

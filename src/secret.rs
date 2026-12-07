@@ -72,6 +72,8 @@ pub enum Place {
     Scenario,
     /// The header's `gherkin.tags[i]`.
     Tag(usize),
+    /// The header's `gherkin.description`.
+    Description,
     /// The label of the marker at this event index.
     Marker(usize),
     /// The output, reassembled across events; the event index where the
@@ -103,6 +105,7 @@ impl fmt::Display for Place {
             Place::Feature => write!(f, "the header's feature"),
             Place::Scenario => write!(f, "the header's scenario name"),
             Place::Tag(i) => write!(f, "the header's tag {i}"),
+            Place::Description => write!(f, "the header's description"),
             Place::Marker(i) => write!(f, "the marker at event {i}"),
             Place::Output(i) => write!(f, "the output from event {i}"),
             Place::Path => write!(f, "the cast's path"),
@@ -352,6 +355,7 @@ pub(crate) fn verify(cast: &Cast, secrets: &Secrets) -> Result<(), (Place, Leak)
         (Place::Title, cast.title.as_str()),
         (Place::Feature, cast.scenario.feature.as_str()),
         (Place::Scenario, cast.scenario.name.as_str()),
+        (Place::Description, cast.scenario.description.as_str()),
     ];
     fields.extend(cast.scenario.tags.iter().enumerate().map(|(i, t)| (Place::Tag(i), t.as_str())));
     fields.extend(
@@ -419,6 +423,7 @@ mod tests {
                 feature: "cli/a.feature".into(),
                 name: "A scenario".into(),
                 tags: vec!["cast".into()],
+                description: "Shows a run.".into(),
             },
             events,
         }
@@ -621,6 +626,16 @@ mod tests {
         let mut c = cast(&["$ "]);
         c.scenario.tags.push(CANARY.into());
         assert_eq!(verify(&c, &s), Err((Place::Tag(1), Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_declared_secret_or_a_token_in_the_description_fails() {
+        let mut c = cast(&["$ "]);
+        c.scenario.description = format!("Uses\nthe token {CANARY}.");
+        assert_eq!(verify(&c, &secrets(&[CANARY])), Err((Place::Description, Leak::Declared(0))));
+        let mut c = cast(&["$ "]);
+        c.scenario.description = format!("Uses {TOKEN}");
+        assert_eq!(verify(&c, &Secrets::default()), Err((Place::Description, Leak::Token("anthropic"))));
     }
 
     #[test]

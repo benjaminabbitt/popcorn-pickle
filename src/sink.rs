@@ -61,7 +61,7 @@ mod tests {
     use crate::cast::{Event, Kind};
 
     fn scenario(feature: &str, name: &str) -> Scenario {
-        Scenario { feature: feature.into(), name: name.into(), tags: vec![] }
+        Scenario { feature: feature.into(), name: name.into(), ..Default::default() }
     }
 
     fn scratch(name: &str) -> PathBuf {
