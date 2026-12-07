@@ -55,7 +55,7 @@ A harness (cucumber-rs, or any runner of gherkin) does these things:
 5. If a step failed: `recorder.failed_at(step_key, message)`, with what the
    harness reports about it (an assertion's message).
 6. `recorder.finish(Outcome::Passed | Outcome::Failed)`:
-   - `Ok(Some(cast))`: a pass, or a failure that was expected.
+   - `Ok(cast)`: a pass, or a failure that was expected.
    - `Err(Error::ScenarioFailed(cast))`: an unexpected failure.
    - `Err(Error::PassedButExpectedToFail(cast))`: a pass that was meant to
      fail.
@@ -66,8 +66,6 @@ A harness (cucumber-rs, or any runner of gherkin) does these things:
 7. Write the cast with `cast.write_under(dir)`. The path is
    `<feature without extension>/<scenario name slug>.cast`, from the
    scenario itself.
-
-`finish` still returns `Option<Cast>` on `Ok`, but it is always `Some`.
 
 The crate knows no harness and no application.
 

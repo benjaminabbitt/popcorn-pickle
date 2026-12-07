@@ -234,9 +234,7 @@ fn main() {
                     let step_failed = matches!(finished, ScenarioFinished::StepFailed(..));
                     match recorder.finish(outcome) {
                         Ok(cast) => {
-                            if let Some(cast) = cast {
-                                cast.write_under(&casts_dir()).expect("the cast is written");
-                            }
+                            cast.write_under(&casts_dir()).expect("the cast is written");
                             if outcome == Outcome::Failed && step_failed {
                                 EXPECTED_FAILURES.fetch_add(1, Ordering::SeqCst);
                             }

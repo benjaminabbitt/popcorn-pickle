@@ -45,7 +45,7 @@ pub struct Scenario {
 /// let steps = vec![Step { key: 1, keyword: "When".into(), text: "I run it".into() }];
 /// let mut recorder = Recorder::new(scenario.clone(), steps);
 /// recorder.exchange(1, "true", "").unwrap();
-/// let cast = recorder.finish(Outcome::Passed).unwrap().unwrap();
+/// let cast = recorder.finish(Outcome::Passed).unwrap();
 /// assert_eq!(cast.title(), "A run");
 /// assert_eq!(cast.scenario(), &scenario);
 /// assert_eq!((cast.width(), cast.height()), (100, 12));

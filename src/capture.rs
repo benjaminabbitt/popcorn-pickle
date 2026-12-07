@@ -158,8 +158,7 @@ impl Recorder {
     /// and, given [`Recorder::failed_at`], the failing step) and comes back
     /// inside [`Error::ScenarioFailed`], unless [`Recorder::expect_failure`]
     /// was called; then it is `Ok`, and a pass is
-    /// [`Error::PassedButExpectedToFail`]. The result is always `Some` on
-    /// `Ok`.
+    /// [`Error::PassedButExpectedToFail`].
     ///
     /// Declared secrets are redacted from everything the cast is built from
     /// before any timing is synthesised, and the built cast is verified as a
@@ -168,7 +167,7 @@ impl Recorder {
     /// is [`Error::SecretInCast`] and there is no cast, whatever the
     /// outcome or expectation. A harness must fail the scenario on any
     /// `Err` (writing the cast first, if it carries one).
-    pub fn finish(self, outcome: Outcome) -> Result<Option<Cast>, Error> {
+    pub fn finish(self, outcome: Outcome) -> Result<Cast, Error> {
         if outcome == Outcome::Passed && self.exchanges.is_empty() {
             return Err(Error::NothingRecorded);
         }
@@ -247,7 +246,7 @@ impl Recorder {
         crate::secret::verify(&cast, &self.secrets)
             .map_err(|(place, leak)| Error::SecretInCast { place, leak })?;
         match (outcome, self.expect_failure) {
-            (Outcome::Passed, false) | (Outcome::Failed, true) => Ok(Some(cast)),
+            (Outcome::Passed, false) | (Outcome::Failed, true) => Ok(cast),
             (Outcome::Failed, false) => Err(Error::ScenarioFailed(Box::new(cast))),
             (Outcome::Passed, true) => Err(Error::PassedButExpectedToFail(Box::new(cast))),
         }
@@ -370,7 +369,7 @@ mod tests {
     }
 
     fn passed() -> Cast {
-        recorded().finish(Outcome::Passed).unwrap().expect("a cast")
+        recorded().finish(Outcome::Passed).unwrap()
     }
 
     fn markers(cast: &Cast) -> Vec<(f64, String)> {
@@ -396,7 +395,7 @@ mod tests {
         let mut r = recorded();
         r.secret(CANARY).unwrap();
         r.exchange(12, &format!("login --token {CANARY}"), "ok\n").unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, CANARY);
         assert!(shown(&cast).contains("$ login --token «redacted»\r\nok\r\n"), "{}", shown(&cast));
     }
@@ -406,7 +405,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.secret(TOKEN).unwrap();
         r.exchange(11, "env", &format!("TOKEN={TOKEN}\nok\n")).unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, TOKEN);
         assert!(shown(&cast).contains("TOKEN=«redacted»\r\n"));
     }
@@ -416,7 +415,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.secret(CANARY).unwrap();
         r.exchange(11, "x", &format!("a {CANARY}\nb {CANARY}\n")).unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, CANARY);
         assert_eq!(shown(&cast).matches("«redacted»").count(), 2);
     }
@@ -437,7 +436,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps);
         r.secret(CANARY).unwrap();
         r.exchange(11, "x", "").unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, CANARY);
         assert_eq!(markers(&cast)[0].1, "Given the token «redacted»");
     }
@@ -453,7 +452,7 @@ mod tests {
         let mut r = Recorder::new(scenario, steps());
         r.secret(CANARY).unwrap();
         r.exchange(11, "x", "").unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, CANARY);
         assert_eq!(cast.title, "Login with «redacted»");
         assert_eq!(cast.scenario.name, "Login with «redacted»");
@@ -472,7 +471,7 @@ mod tests {
     #[test]
     fn test_the_description_is_carried_with_its_common_indentation_trimmed() {
         let text = "\n    Why this scenario exists.\n\n    It shows:\n      - one thing\n    \n";
-        let cast = described(text).finish(Outcome::Passed).unwrap().unwrap();
+        let cast = described(text).finish(Outcome::Passed).unwrap();
         assert_eq!(cast.scenario().description, "Why this scenario exists.\n\nIt shows:\n  - one thing");
         let header: serde_json::Value = serde_json::from_str(cast.render().lines().next().unwrap()).unwrap();
         assert_eq!(header["gherkin"]["description"], "Why this scenario exists.\n\nIt shows:\n  - one thing");
@@ -480,24 +479,24 @@ mod tests {
 
     #[test]
     fn test_only_spaces_and_tabs_count_as_indentation() {
-        let cast = described("  \u{3000}wide\n  narrow").finish(Outcome::Passed).unwrap().unwrap();
+        let cast = described("  \u{3000}wide\n  narrow").finish(Outcome::Passed).unwrap();
         assert_eq!(cast.scenario().description, "\u{3000}wide\nnarrow");
         // Other Unicode spaces are text: never cut, whatever their width.
-        let cast = described("\u{3000}a\n \u{3000}b").finish(Outcome::Passed).unwrap().unwrap();
+        let cast = described("\u{3000}a\n \u{3000}b").finish(Outcome::Passed).unwrap();
         assert_eq!(cast.scenario().description, "\u{3000}a\n \u{3000}b");
     }
 
     #[test]
     fn test_an_already_flush_description_is_unchanged() {
-        let cast = described("One line.\nAnother.").finish(Outcome::Passed).unwrap().unwrap();
+        let cast = described("One line.\nAnother.").finish(Outcome::Passed).unwrap();
         assert_eq!(cast.scenario().description, "One line.\nAnother.");
     }
 
     #[test]
     fn test_no_description_leaves_the_header_without_one() {
-        let cast = described("").finish(Outcome::Passed).unwrap().unwrap();
+        let cast = described("").finish(Outcome::Passed).unwrap();
         assert!(!cast.render().contains("description"));
-        let blank = described("  \n \n").finish(Outcome::Passed).unwrap().unwrap();
+        let blank = described("  \n \n").finish(Outcome::Passed).unwrap();
         assert_eq!(blank.render(), cast.render());
     }
 
@@ -505,7 +504,7 @@ mod tests {
     fn test_a_secret_in_the_description_is_redacted() {
         let mut r = described(&format!("  Logs in with\n  {CANARY} as the token."));
         r.secret(CANARY).unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, CANARY);
         assert_eq!(cast.scenario().description, "Logs in with\n«redacted» as the token.");
     }
@@ -527,7 +526,7 @@ mod tests {
         let json = serde_json::json!({ "token": secret }).to_string();
         r.exchange(11, "cat creds.json", &json).unwrap();
         r.exchange(11, &format!("echo '{secret}'"), secret).unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_absent(&cast, secret);
         assert!(shown(&cast).contains(r#"{"token":"«redacted»"}"#), "{}", shown(&cast));
     }
@@ -537,7 +536,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "env", &format!("T={CANARY}")).unwrap();
         r.secret(CANARY).unwrap();
-        assert_absent(&r.finish(Outcome::Passed).unwrap().unwrap(), CANARY);
+        assert_absent(&r.finish(Outcome::Passed).unwrap(), CANARY);
     }
 
     #[test]
@@ -566,7 +565,7 @@ mod tests {
         let mut r = recorded();
         r.secret(CANARY).unwrap();
         r.secret(TOKEN).unwrap();
-        assert_eq!(r.finish(Outcome::Passed).unwrap().unwrap(), passed());
+        assert_eq!(r.finish(Outcome::Passed).unwrap(), passed());
     }
 
     #[test]
@@ -577,7 +576,7 @@ mod tests {
             let mut r = Recorder::new(scenario(), steps);
             r.secret(secret).unwrap();
             r.exchange(11, &format!("login {secret}"), &format!("{secret}\n")).unwrap();
-            r.finish(Outcome::Passed).unwrap().unwrap()
+            r.finish(Outcome::Passed).unwrap()
         };
         // Same cast, timing and size included, whatever the length.
         assert_eq!(run("abcdefgh").render(), run(TOKEN).render());
@@ -688,7 +687,7 @@ mod tests {
                 _ => r.exchange(11, "x", &serde_json::json!({ "t": text }).to_string()).unwrap(),
             }
             match r.finish(Outcome::Passed) {
-                Ok(Some(cast)) => {
+                Ok(cast) => {
                     assert_absent(&cast, secret);
                     casts += 1;
                 }
@@ -729,7 +728,7 @@ mod tests {
     fn test_a_failed_scenario_expected_to_fail_yields_its_cast() {
         let mut r = failed_at_11();
         r.expect_failure();
-        let cast = r.finish(Outcome::Failed).unwrap().expect("a cast");
+        let cast = r.finish(Outcome::Failed).unwrap();
         assert_eq!(cast.outcome(), Outcome::Failed);
     }
 
@@ -829,7 +828,7 @@ mod tests {
         steps.push(Step { key: 21, keyword: "And".into(), text: "the output says so".into() });
         let mut r = Recorder::new(scenario(), steps);
         r.exchange(11, "ctxloom init --bare", "initialised\n").unwrap();
-        let m = markers(&r.finish(Outcome::Passed).unwrap().unwrap());
+        let m = markers(&r.finish(Outcome::Passed).unwrap());
         assert_eq!(m.len(), 5);
         assert!(m.windows(2).all(|w| w[0].0 < w[1].0), "{m:?}");
     }
@@ -858,7 +857,7 @@ mod tests {
             ];
             let mut r = Recorder::new(scenario(), steps);
             r.exchange(2, "x", "").unwrap();
-            let m = markers(&r.finish(Outcome::Passed).unwrap().unwrap());
+            let m = markers(&r.finish(Outcome::Passed).unwrap());
             m[1].0 - m[0].0
         };
         let short = gap("a project");
@@ -874,7 +873,7 @@ mod tests {
         let gap = |output: &str| {
             let mut r = Recorder::new(scenario(), steps());
             r.exchange(11, "ctxloom init", output).unwrap();
-            let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+            let cast = r.finish(Outcome::Passed).unwrap();
             let prompt = cast.events.iter().rfind(|e| e.data == "$ ").unwrap().time;
             markers(&cast)[2].0 - prompt
         };
@@ -946,7 +945,7 @@ mod tests {
     fn test_output_without_a_trailing_newline_still_returns_to_a_fresh_line() {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "ctxloom version", "1.2.3").unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_eq!(shown(&cast), "$ ctxloom version\r\n1.2.3\r\n$ ");
     }
 
@@ -954,7 +953,7 @@ mod tests {
     fn test_a_command_with_no_output_shows_the_next_prompt_directly() {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "true", "").unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         assert_eq!(shown(&cast), "$ true\r\n$ ");
     }
 
@@ -963,7 +962,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "first", "1\n").unwrap();
         r.exchange(11, "second", "2\n").unwrap();
-        let text = shown(&r.finish(Outcome::Passed).unwrap().unwrap());
+        let text = shown(&r.finish(Outcome::Passed).unwrap());
         assert!(text.find("first").unwrap() < text.find("second").unwrap());
     }
 
@@ -972,7 +971,7 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(12, "later", "b\n").unwrap();
         r.exchange(11, "earlier", "a\n").unwrap();
-        let text = shown(&r.finish(Outcome::Passed).unwrap().unwrap());
+        let text = shown(&r.finish(Outcome::Passed).unwrap());
         assert!(text.find("earlier").unwrap() < text.find("later").unwrap());
     }
 
@@ -983,14 +982,14 @@ mod tests {
         assert!((12..=40).contains(&cast.height));
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "x", &"line\n".repeat(500)).unwrap();
-        assert_eq!(r.finish(Outcome::Passed).unwrap().unwrap().height, 40);
+        assert_eq!(r.finish(Outcome::Passed).unwrap().height, 40);
     }
 
     #[test]
     fn test_a_long_output_is_paced_within_the_cap() {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "x", &"line\n".repeat(1000)).unwrap();
-        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
         let lines: Vec<_> = cast.events.iter().filter(|e| e.data == "line\r\n").collect();
         let span = lines.last().unwrap().time - lines.first().unwrap().time;
         assert!(span <= Timing::default().output_cap + 1e-9, "{span}");
