@@ -14,6 +14,13 @@
 //! `cargo test -q --test recording -- --input tests/fixtures/<name>.feature`
 //! (cargo finds this package above the scratch directory and runs the test
 //! from the package root), then looks at the casts that run wrote.
+//!
+//! A scenario can also drive a terminal session: `When I start `<command>`
+//! in a terminal` runs it on a pty with util-linux `script`, as ctxloom's
+//! harness does. A thread reads the pty's output as it comes, noting each
+//! read's time and the step running; the steps type into it and wait for
+//! what it shows; and the recorder gets the reads and the typing with
+//! their real times (session mode).
 
 use cucumber::event::{ScenarioFinished, StepError};
 use cucumber::gherkin::Step as GherkinStep;
@@ -22,9 +29,13 @@ use popcorn_pickle::capture::{Outcome, Recorder, Step};
 use popcorn_pickle::cast::Scenario;
 use popcorn_pickle::secret::REDACTED;
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -62,7 +73,29 @@ struct Run {
     /// declared secret replaced by «redacted». The checks look at this, so a
     /// step reads as what is on screen.
     output: String,
+    /// The terminal session the scenario drives, if it started one.
+    session: Option<Session>,
 }
+
+/// What a session's pty gave its reader: the step running, when, the bytes.
+type Reads = Arc<Mutex<Vec<(usize, Duration, Vec<u8>)>>>;
+
+/// A command running on a pty under `script`.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    /// The session's clock starts here.
+    start: Instant,
+    /// The step running, for the reader to note against each read.
+    step: Arc<AtomicUsize>,
+    reads: Reads,
+    /// How many reads are already handed to the recorder.
+    recorded: usize,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// How long a step waits for a session to show something.
+const SESSION_WAIT: Duration = Duration::from_secs(20);
 
 impl fmt::Debug for Run {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,6 +107,51 @@ impl Run {
     /// Note the step now running.
     fn at(&mut self, step: &GherkinStep) {
         self.step = step.position.line;
+        if let Some(session) = &self.session {
+            session.step.store(self.step, Ordering::SeqCst);
+        }
+    }
+
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("a step started a terminal session")
+    }
+
+    /// Hand the session's new reads to the recorder.
+    fn record_reads(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
+        let reads = session.reads.lock().expect("the reads");
+        let new: Vec<_> = reads[session.recorded..].to_vec();
+        drop(reads);
+        session.recorded += new.len();
+        for (step, at, bytes) in new {
+            self.recorder().session_output(step, at, &bytes).expect("the step is known");
+        }
+    }
+
+    /// Everything the session has shown so far, as its cast shows it.
+    fn screen(&mut self) -> String {
+        let reads = self.session().reads.lock().expect("the reads");
+        let bytes: Vec<u8> = reads.iter().flat_map(|(_, _, b)| b.iter().copied()).collect();
+        drop(reads);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        self.secrets.iter().fold(text, |out, secret| out.replace(secret.as_str(), REDACTED))
+    }
+
+    /// Wait until the session has shown nothing new for a moment: before
+    /// typing, so what is typed follows what the program printed; after,
+    /// so the echo and the program's prompt reply belong to the step that
+    /// typed.
+    fn settle(&mut self) {
+        let deadline = Instant::now() + SESSION_WAIT;
+        let mut seen = usize::MAX;
+        while Instant::now() < deadline {
+            let now = self.session().reads.lock().expect("the reads").len();
+            if now == seen {
+                return;
+            }
+            seen = now;
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
 
     fn recorder(&mut self) -> &mut Recorder {
@@ -126,6 +204,96 @@ fn i_run(run: &mut Run, step: &GherkinStep, command: String) {
     let output = String::from_utf8_lossy(&bytes).into_owned();
     run.recorder().exchange(step.position.line, &command, &output).expect("the step is known");
     run.output = run.secrets.iter().fold(output, |out, secret| out.replace(secret.as_str(), REDACTED));
+}
+
+#[when(regex = r"^I start `(.*)` in a terminal$")]
+fn start_session(run: &mut Run, step: &GherkinStep, command: String) {
+    // `script` runs the command on a pty of its own and copies what the
+    // pty shows to its stdout, and its stdin to the pty: the pty echoes
+    // what is typed, as a terminal would. `-e` returns the command's exit
+    // code, `-f` flushes each write.
+    let (mut reader, writer) = std::io::pipe().expect("a pipe");
+    let mut script = Command::new("script");
+    script
+        .args(["-qefc", &command, "/dev/null"])
+        .current_dir(&run.dir)
+        .env("POPCORN_CASTS", run.dir.join("casts"))
+        .env("PS1", "$ ")
+        .envs(run.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().expect("a second writer"))
+        .stderr(writer);
+    let mut child = script.spawn().expect("script runs");
+    drop(script);
+    let start = Instant::now();
+    let reads: Reads = Arc::default();
+    let current = Arc::new(AtomicUsize::new(step.position.line));
+    let thread = {
+        let (reads, current) = (reads.clone(), current.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut reader, &mut buf) {
+                let read = (current.load(Ordering::SeqCst), start.elapsed(), buf[..n].to_vec());
+                reads.lock().expect("the reads").push(read);
+            }
+        })
+    };
+    run.session = Some(Session {
+        stdin: child.stdin.take(),
+        child,
+        start,
+        step: current,
+        reads,
+        recorded: 0,
+        reader: Some(thread),
+    });
+    run.at(step);
+    // Wait for the program to show something (a prompt).
+    let deadline = Instant::now() + SESSION_WAIT;
+    while run.screen().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run.record_reads();
+}
+
+#[when(regex = r"^I type `(.*)` and press Enter$")]
+fn type_line(run: &mut Run, step: &GherkinStep, text: String) {
+    run.at(step);
+    run.settle();
+    run.record_reads();
+    let line = format!("{text}\n");
+    let session = run.session();
+    let at = session.start.elapsed();
+    let stdin = session.stdin.as_mut().expect("the session's input is open");
+    stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).expect("the session takes input");
+    run.recorder().session_input(step.position.line, at, &line).expect("the step is known");
+    // The echo, and whatever the program prints at once, belong to this
+    // step: wait for it before the next step begins.
+    run.settle();
+    run.record_reads();
+}
+
+#[then(expr = "the terminal shows {string}")]
+fn terminal_shows(run: &mut Run, step: &GherkinStep, expected: String) {
+    run.at(step);
+    let deadline = Instant::now() + SESSION_WAIT;
+    while !run.screen().contains(&expected) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run.record_reads();
+    let screen = run.screen();
+    assert!(screen.contains(&expected), "{expected:?} not shown:\n{screen}");
+}
+
+#[then(expr = "the session ends with exit code {int}")]
+fn session_ends(run: &mut Run, step: &GherkinStep, code: i32) {
+    run.at(step);
+    let session = run.session();
+    drop(session.stdin.take());
+    let status = session.child.wait().expect("the session ends");
+    session.reader.take().expect("a reader").join().expect("the reader ends");
+    run.record_reads();
+    assert_eq!(status.code(), Some(code));
 }
 
 #[then(expr = "the output is {string}")]
@@ -223,6 +391,17 @@ fn main() {
             .after(|_, _, _, finished, run| {
                 Box::pin(async move {
                     let Some(run) = run else { return };
+                    // A session still running (its scenario failed) is
+                    // stopped; what it showed up to then is recorded.
+                    if let Some(session) = run.session.as_mut() {
+                        drop(session.stdin.take());
+                        let _ = session.child.kill();
+                        let _ = session.child.wait();
+                        if let Some(reader) = session.reader.take() {
+                            let _ = reader.join();
+                        }
+                    }
+                    run.record_reads();
                     let Some(mut recorder) = run.recorder.take() else { return };
                     let outcome = match finished {
                         ScenarioFinished::StepPassed => Outcome::Passed,

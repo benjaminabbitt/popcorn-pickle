@@ -84,3 +84,24 @@ Feature: popcorn-pickle records its own scenarios
     When I run `cargo test -q --test recording -- --input tests/fixtures/undefined-step.feature 2>/dev/null; echo "exit code $?"`
     Then the output contains "a step matched no definition, so it was skipped"
     And the output contains "exit code 1"
+
+  Scenario: An interactive terminal session plays back as it really ran
+    A shell, or a full-screen program such as an agent's interview, is not
+    a series of one-shot commands: the harness drives it on a pty for as
+    long as it runs. So its recording is the pty's real output, as it
+    arrived, and each step's marker falls where that step really happened.
+    Long waits are cut to two seconds (the idle limit), so a slow command
+    doesn't stall the replay while a typed answer still reads naturally.
+    What the harness types shows as the pty echoed it, typed out at a
+    made-up speed: only the timing is invented. The harness runs the
+    session with util-linux script, as ctxloom's harness does.
+
+    When I start `sh -i` in a terminal
+    And I type `sleep 4; echo "slept $((2 + 2)) seconds"` and press Enter
+    Then the terminal shows "slept 4 seconds"
+    When I type `printf 'Your name? '; read name` and press Enter
+    And I type `Ben` and press Enter
+    And I type `echo "Hello, $name"` and press Enter
+    Then the terminal shows "Hello, Ben"
+    When I type `exit` and press Enter
+    Then the session ends with exit code 0
