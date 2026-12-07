@@ -19,7 +19,7 @@ written.**
 A harness (cucumber-rs, or any runner of gherkin) does four things:
 
 1. `Recorder::new(scenario, steps)`: the scenario's identity (feature path,
-   name, tags) and its steps, each with a key of the harness's choosing.
+   name, tags, description) and its steps, each with a key of the harness's choosing.
 2. `recorder.secret(value)` for each secret the run could print (a token
    in its environment), at any time before `finish`.
 3. `recorder.exchange(step_key, input, output)` for each command a step ran.
@@ -39,7 +39,7 @@ not split across keystrokes, not escaped. Two layers, in `finish`:
 1. **Redaction, before any timing is made up.** Each declared secret is
    replaced by the fixed marker `«redacted»` in every command's input and
    output, every step label, and the scenario's name (so the title and the
-   file name), feature and tags. It is looked for raw, JSON-escaped (once
+   file name), feature, tags and description. It is looked for raw, JSON-escaped (once
    and twice), and base64 (standard and URL-safe, at each byte alignment).
    Typing, pacing, dwell and screen height are computed from the redacted
    text, so they reveal nothing of a secret's length.
@@ -47,7 +47,7 @@ not split across keystrokes, not escaped. Two layers, in `finish`:
    output reassembled across events, both as recorded and as a terminal
    shows it (escape sequences, control characters and line breaks
    dropped, so a secret coloured or wrapped mid-way is still one run);
-   every marker label; the title and header fields; its path; and the
+   every marker label; the title and header fields (description included); its path; and the
    rendered asciicast text. If a declared secret in any form above, any
    12 characters of one (`FRAGMENT_CHARS`, taken after a token's public
    prefix), or a token-shaped string is found, `finish` returns
@@ -115,9 +115,16 @@ What the check does not see, accepted as known risks:
   step_max)` (defaults 0.6 s, 0.12 s, 10 s). The cast closes with an empty
   output event after the last step's dwell.
 - The header holds `title` (the scenario name) and a `gherkin` object
-  (`feature`, `scenario`, `tags`), which is not part of asciicast v2 (players
-  ignore unknown header keys). A page reads it to join the cast to the
-  rendered scenario.
+  (`feature`, `scenario`, `tags`, and `description` when the scenario has
+  one), which is not part of asciicast v2 (players ignore unknown header
+  keys). A page reads it to join the cast to the rendered scenario.
+- `description` is the free text under the `Scenario:` line (its purpose
+  and context, while the steps stay literal), for a page to show beside
+  the recording. Line breaks are kept (`\n` in the JSON string); blank
+  lines at either end and the indentation the lines share (spaces and
+  tabs) are removed, relative indentation kept. It is redacted and checked
+  like the name. With no description the key is absent, and the header is
+  byte-for-byte what it was before the field existed.
 - Output uses `\r\n`, as a terminal wants.
 
 Timing is deterministic: the same run renders the same cast.
