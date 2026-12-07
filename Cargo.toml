@@ -2,7 +2,7 @@
 name = "popcorn-pickle"
 version = "0.1.0"
 edition = "2021"
-description = "Record a passing gherkin scenario's real test run as an asciinema cast (asciicast v2)"
+description = "Record a gherkin scenario's real test run, passing or failing, as an asciinema cast (asciicast v2)"
 license = "Apache-2.0"
 
 [dependencies]

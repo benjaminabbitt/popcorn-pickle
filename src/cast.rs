@@ -2,6 +2,7 @@
 //! (<https://docs.asciinema.org/manual/asciicast/v2/>): a JSON header line,
 //! then one `[time, code, data]` array per line.
 
+use crate::capture::Outcome;
 use serde_json::json;
 
 /// What an event is: output the terminal shows, or a marker the player
@@ -74,7 +75,15 @@ pub struct Cast {
     pub(crate) title: String,
     pub(crate) scenario: Scenario,
     pub(crate) events: Vec<Event>,
+    pub(crate) outcome: Outcome,
+    /// The label of the step that failed, when the harness named it.
+    pub(crate) failed_step: Option<String>,
 }
+
+// Event times are whole milliseconds of a finite clock, never NaN, so
+// equality is total. (Lets [`crate::capture::Error`], which can carry a
+// cast, stay `Eq`.)
+impl Eq for Cast {}
 
 impl Cast {
     /// Terminal columns.
@@ -102,6 +111,17 @@ impl Cast {
         &self.events
     }
 
+    /// How the recorded run ended.
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// The label (`<Keyword> <text>`, redacted) of the step that failed,
+    /// when the run failed and the harness named the step.
+    pub fn failed_step(&self) -> Option<&str> {
+        self.failed_step.as_deref()
+    }
+
     /// Seconds from start to the last event.
     pub fn duration(&self) -> f64 {
         self.events.last().map_or(0.0, |e| e.time)
@@ -127,6 +147,14 @@ impl Cast {
         // as it did before the field existed.
         if !self.scenario.description.is_empty() {
             header["gherkin"]["description"] = json!(self.scenario.description);
+        }
+        // Likewise only for a failed run: a passing cast's header is as it
+        // was before failures were recorded.
+        if self.outcome == Outcome::Failed {
+            header["gherkin"]["outcome"] = json!("failed");
+            if let Some(step) = &self.failed_step {
+                header["gherkin"]["failed_step"] = json!(step);
+            }
         }
         let mut out = format!("{header}\n");
         for event in &self.events {
@@ -161,6 +189,8 @@ mod tests {
                 Event { time: 0.0, kind: Kind::Marker, data: "Given a project".into() },
                 Event { time: 0.5, kind: Kind::Output, data: "$ ctxloom init\r\n".into() },
             ],
+            outcome: Outcome::Passed,
+            failed_step: None,
         }
     }
 
@@ -233,6 +263,27 @@ mod tests {
         assert_eq!(header["gherkin"]["description"], "Why this matters.\n\n  - a point");
         assert!(cast.render().lines().next().unwrap().contains(r#""description":"Why this matters.\n\n  - a point""#));
         assert_eq!(cast.render().lines().count(), 3);
+    }
+
+    #[test]
+    fn test_render_header_of_a_failed_cast_names_the_outcome_and_the_failing_step() {
+        let mut cast = sample();
+        cast.outcome = Outcome::Failed;
+        cast.failed_step = Some("Given a project".into());
+        let header = &lines(&cast)[0];
+        assert_eq!(header["gherkin"]["outcome"], "failed");
+        assert_eq!(header["gherkin"]["failed_step"], "Given a project");
+        assert_eq!(cast.outcome(), Outcome::Failed);
+        assert_eq!(cast.failed_step(), Some("Given a project"));
+    }
+
+    #[test]
+    fn test_render_header_of_a_failed_cast_without_a_known_step_names_only_the_outcome() {
+        let mut cast = sample();
+        cast.outcome = Outcome::Failed;
+        let header = &lines(&cast)[0];
+        assert_eq!(header["gherkin"]["outcome"], "failed");
+        assert!(header["gherkin"].get("failed_step").is_none());
     }
 
     #[test]

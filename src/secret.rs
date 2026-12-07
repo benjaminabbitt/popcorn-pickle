@@ -426,6 +426,8 @@ mod tests {
                 description: "Shows a run.".into(),
             },
             events,
+            outcome: crate::capture::Outcome::Passed,
+            failed_step: None,
         }
     }
 

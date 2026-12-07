@@ -100,6 +100,8 @@ mod tests {
             title: "t".into(),
             scenario: scenario("cli/init.feature", "A first init"),
             events: vec![Event { time: 0.0, kind: Kind::Output, data: "$ ".into() }],
+            outcome: crate::capture::Outcome::Passed,
+            failed_step: None,
         };
         let path = cast.write_under(&dir).unwrap();
         assert_eq!(path, dir.join("cli/init/a-first-init.cast"));
@@ -117,6 +119,8 @@ mod tests {
             title: "t".into(),
             scenario: scenario("cli/init.feature", "A first init"),
             events: vec![Event { time: 0.0, kind: Kind::Output, data: format!("KEY={token}") }],
+            outcome: crate::capture::Outcome::Passed,
+            failed_step: None,
         };
         let err = cast.write_under(&dir).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);

@@ -1,7 +1,8 @@
 //! The harness-agnostic capture: what a recorded scenario needs, whichever
 //! runner fed it. A harness names the scenario and its steps, reports each
 //! command's input and output against the step that ran it, and finishes
-//! with the scenario's outcome.
+//! with the scenario's outcome. A failed run is recorded too, marked
+//! failed, and is an error unless the recorder was told to expect it.
 
 use crate::cast::{Cast, Event, Kind, Scenario};
 use crate::secret::{Leak, Place, Refused, Secrets, MIN_SECRET_CHARS};
@@ -25,6 +26,25 @@ pub enum Error {
     /// and what kind, never the text that matched. A harness must fail the
     /// scenario on this, as on any error from [`Recorder::finish`].
     SecretInCast { place: Place, leak: Leak },
+    /// The scenario failed and failure was not expected. The cast of the
+    /// failed run (checked for secrets like any other) is carried, so the
+    /// harness can write it, then fail the scenario. See [`Error::cast`].
+    ScenarioFailed(Box<Cast>),
+    /// [`Recorder::expect_failure`] was called but the scenario passed. The
+    /// cast of the passing run is carried, as for [`Error::ScenarioFailed`].
+    PassedButExpectedToFail(Box<Cast>),
+}
+
+impl Error {
+    /// The cast an error still carries: only [`Error::ScenarioFailed`] and
+    /// [`Error::PassedButExpectedToFail`] have one. Never a cast that
+    /// failed its secret check: that is [`Error::SecretInCast`], with none.
+    pub fn cast(&self) -> Option<&Cast> {
+        match self {
+            Error::ScenarioFailed(cast) | Error::PassedButExpectedToFail(cast) => Some(cast),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -39,13 +59,16 @@ impl fmt::Display for Error {
             Error::SecretInCast { place, leak } => {
                 write!(f, "no cast: {leak} found in {place}")
             }
+            Error::ScenarioFailed(_) => write!(f, "the scenario failed (its cast shows where)"),
+            Error::PassedButExpectedToFail(_) => write!(f, "the scenario passed but was expected to fail"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-/// How the scenario ended; only a pass yields a cast.
+/// How the scenario ended. Either way there is a cast (unless it could
+/// hold a secret); a failure is an error unless it was expected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Passed,
@@ -69,6 +92,9 @@ pub struct Recorder {
     timing: Timing,
     exchanges: Vec<(usize, String, String)>,
     secrets: Secrets,
+    expect_failure: bool,
+    /// The step that failed, and what the harness said about it.
+    failure: Option<(usize, String)>,
 }
 
 impl Recorder {
@@ -79,7 +105,28 @@ impl Recorder {
             timing: Timing::default(),
             exchanges: Vec::new(),
             secrets: Secrets::default(),
+            expect_failure: false,
+            failure: None,
         }
+    }
+
+    /// This scenario is meant to fail (a deliberate failure, for a demo):
+    /// [`Recorder::finish`] then returns the cast of a failed run as `Ok`,
+    /// and a pass is the error ([`Error::PassedButExpectedToFail`]).
+    pub fn expect_failure(&mut self) {
+        self.expect_failure = true;
+    }
+
+    /// The step that failed, and what the harness reports about it (an
+    /// assertion's message). The cast stops at that step, the later steps
+    /// having not run, and shows `✗ failed: <step>` and `message` after its
+    /// commands. Redacted and checked like everything else.
+    pub fn failed_at(&mut self, step: usize, message: &str) -> Result<(), Error> {
+        if !self.steps.iter().any(|s| s.key == step) {
+            return Err(Error::UnknownStep(step));
+        }
+        self.failure = Some((step, message.to_string()));
+        Ok(())
     }
 
     /// A value that must never reach the cast (a token in the run's
@@ -105,21 +152,31 @@ impl Recorder {
         Ok(())
     }
 
-    /// The cast of a passed scenario; none for a failed one.
+    /// The cast of the run, passed or failed.
+    ///
+    /// A failed run's cast is marked failed (its header names the outcome
+    /// and, given [`Recorder::failed_at`], the failing step) and comes back
+    /// inside [`Error::ScenarioFailed`], unless [`Recorder::expect_failure`]
+    /// was called; then it is `Ok`, and a pass is
+    /// [`Error::PassedButExpectedToFail`]. The result is always `Some` on
+    /// `Ok`.
     ///
     /// Declared secrets are redacted from everything the cast is built from
     /// before any timing is synthesised, and the built cast is verified as a
     /// whole: if it could still hold a secret (a declared one in any form
     /// looked for, a fragment of one, or a token-shaped string), the result
-    /// is [`Error::SecretInCast`] and there is no cast. A harness must fail
-    /// the scenario on any `Err`.
+    /// is [`Error::SecretInCast`] and there is no cast, whatever the
+    /// outcome or expectation. A harness must fail the scenario on any
+    /// `Err` (writing the cast first, if it carries one).
     pub fn finish(self, outcome: Outcome) -> Result<Option<Cast>, Error> {
-        if outcome == Outcome::Failed {
-            return Ok(None);
-        }
-        if self.exchanges.is_empty() {
+        if outcome == Outcome::Passed && self.exchanges.is_empty() {
             return Err(Error::NothingRecorded);
         }
+        // A pass has no failing step, whatever the harness reported.
+        let failure = match outcome {
+            Outcome::Passed => None,
+            Outcome::Failed => self.failure.as_ref(),
+        };
         // Redact at the boundary: nothing below sees a declared secret, so
         // keystrokes, line pacing and dwell can neither split one nor
         // reveal its length.
@@ -137,6 +194,7 @@ impl Recorder {
             .collect();
         let mut clock = Clock { at: 0.0, events: Vec::new() };
         clock.show(Kind::Output, "$ ");
+        let mut failed_step = None;
         for step in &self.steps {
             let label = redact(&format!("{} {}", step.keyword, step.text));
             clock.show(Kind::Marker, &label);
@@ -145,9 +203,25 @@ impl Recorder {
                 self.perform(&mut clock, input, output);
                 words += input.split_whitespace().count() + output.split_whitespace().count();
             }
+            let failed_here = failure.filter(|(key, _)| *key == step.key);
+            if let Some((_, message)) = failed_here {
+                let message = redact(message);
+                words += message.split_whitespace().count();
+                show_failure(&mut clock, Some(&label), &message);
+                failed_step = Some(label);
+            }
             // Hold the step on screen, so the next marker comes later and
             // every step has a moment of its own.
             clock.wait(self.timing.dwell(words));
+            if failed_here.is_some() {
+                // The later steps did not run: they get no marker.
+                break;
+            }
+        }
+        if outcome == Outcome::Failed && failed_step.is_none() {
+            // Failed, but not at a step the harness named.
+            show_failure(&mut clock, None, "");
+            clock.wait(self.timing.dwell(1));
         }
         // Close after the last step's dwell: a player hides a marker that is
         // not before the end, so the cast must end strictly after it. An
@@ -165,11 +239,18 @@ impl Recorder {
             title: scenario.name.clone(),
             scenario,
             events: clock.events,
+            outcome,
+            failed_step,
         };
-        // Fail closed: a cast that could hold a secret is not returned.
+        // Fail closed: a cast that could hold a secret is not returned, in
+        // an error or otherwise.
         crate::secret::verify(&cast, &self.secrets)
             .map_err(|(place, leak)| Error::SecretInCast { place, leak })?;
-        Ok(Some(cast))
+        match (outcome, self.expect_failure) {
+            (Outcome::Passed, false) | (Outcome::Failed, true) => Ok(Some(cast)),
+            (Outcome::Failed, false) => Err(Error::ScenarioFailed(Box::new(cast))),
+            (Outcome::Passed, true) => Err(Error::PassedButExpectedToFail(Box::new(cast))),
+        }
     }
 
     /// Type `input` after the prompt already shown, "print" `output`, and
@@ -191,6 +272,18 @@ impl Recorder {
         }
         clock.wait(timing.after_output);
         clock.show(Kind::Output, "$ ");
+    }
+}
+
+/// Replace the prompt left after the step's commands with a red
+/// `✗ failed: <step>` line, then the harness's message as it is, a line
+/// at a time.
+fn show_failure(clock: &mut Clock, label: Option<&str>, message: &str) {
+    let what = label.map_or("✗ failed".to_string(), |l| format!("✗ failed: {l}"));
+    clock.show(Kind::Output, &format!("\r\x1b[K\x1b[1;31m{what}\x1b[0m\r\n"));
+    for line in message.lines() {
+        clock.wait(0.05);
+        clock.show(Kind::Output, &format!("{line}\r\n"));
     }
 }
 
@@ -499,10 +592,41 @@ mod tests {
     }
 
     #[test]
-    fn test_a_failed_scenario_with_a_secret_still_yields_no_cast_and_no_error() {
+    fn test_a_failed_scenario_with_a_secret_yields_no_cast_even_when_failure_is_expected() {
+        for expect in [false, true] {
+            let mut r = Recorder::new(scenario(), steps());
+            if expect {
+                r.expect_failure();
+            }
+            r.exchange(11, "env", TOKEN).unwrap();
+            assert!(matches!(r.finish(Outcome::Failed), Err(Error::SecretInCast { .. })), "{expect}");
+        }
+    }
+
+    #[test]
+    fn test_a_passed_scenario_expected_to_fail_with_a_secret_yields_no_cast() {
         let mut r = Recorder::new(scenario(), steps());
+        r.expect_failure();
         r.exchange(11, "env", TOKEN).unwrap();
-        assert_eq!(r.finish(Outcome::Failed), Ok(None));
+        assert!(matches!(r.finish(Outcome::Passed), Err(Error::SecretInCast { .. })));
+    }
+
+    #[test]
+    fn test_a_secret_in_the_failure_message_is_redacted() {
+        let mut r = recorded();
+        r.secret(CANARY).unwrap();
+        r.failed_at(11, &format!("expected {CANARY}")).unwrap();
+        let cast = r.finish(Outcome::Failed).unwrap_err().cast().unwrap().clone();
+        assert_absent(&cast, CANARY);
+        assert!(shown(&cast).contains("expected «redacted»"), "{}", shown(&cast));
+    }
+
+    #[test]
+    fn test_a_token_in_the_failure_message_yields_no_cast() {
+        let mut r = recorded();
+        r.expect_failure();
+        r.failed_at(11, &format!("expected {TOKEN}")).unwrap();
+        assert!(matches!(r.finish(Outcome::Failed), Err(Error::SecretInCast { place: Place::Output(_), .. })));
     }
 
     #[test]
@@ -515,7 +639,14 @@ mod tests {
         r.exchange(11, "x", TOKEN).unwrap();
         let token = r.finish(Outcome::Passed).unwrap_err();
         let refused = recorded().secret("tiny-pw").unwrap_err();
-        for e in [fragment, token, refused] {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.secret(TOKEN).unwrap();
+        r.exchange(11, CANARY, TOKEN).unwrap();
+        r.failed_at(11, &format!("{CANARY} != {TOKEN}")).unwrap();
+        let failed = r.finish(Outcome::Failed).unwrap_err();
+        assert!(failed.cast().is_some());
+        for e in [fragment, token, refused, failed] {
             for text in [format!("{e}"), format!("{e:?}"), format!("{e:#?}")] {
                 for secret in [CANARY, TOKEN, "tiny-pw"] {
                     assert!(!text.contains(&secret[..7]), "{text}");
@@ -576,15 +707,87 @@ mod tests {
         assert_eq!(cast.scenario, scenario());
     }
 
-    #[test]
-    fn test_a_failed_scenario_yields_no_cast() {
-        assert_eq!(recorded().finish(Outcome::Failed), Ok(None));
+    // --- failures ---
+
+    fn failed_at_11() -> Recorder {
+        let mut r = recorded();
+        r.failed_at(11, "assertion failed\n  left: 1\n right: 2").unwrap();
+        r
     }
 
     #[test]
-    fn test_a_failed_scenario_with_nothing_recorded_still_yields_no_cast_and_no_error() {
-        let r = Recorder::new(scenario(), steps());
-        assert_eq!(r.finish(Outcome::Failed), Ok(None));
+    fn test_a_failed_scenario_is_an_error_that_still_carries_its_cast() {
+        let err = failed_at_11().finish(Outcome::Failed).unwrap_err();
+        assert!(matches!(err, Error::ScenarioFailed(_)), "{err:?}");
+        let cast = err.cast().expect("the cast of the failed run");
+        assert_eq!(cast.outcome(), Outcome::Failed);
+        assert_eq!(cast.failed_step(), Some("When I run \"ctxloom init\""));
+        assert_eq!(cast.title(), "A first init");
+    }
+
+    #[test]
+    fn test_a_failed_scenario_expected_to_fail_yields_its_cast() {
+        let mut r = failed_at_11();
+        r.expect_failure();
+        let cast = r.finish(Outcome::Failed).unwrap().expect("a cast");
+        assert_eq!(cast.outcome(), Outcome::Failed);
+    }
+
+    #[test]
+    fn test_a_passed_scenario_expected_to_fail_is_an_error_that_still_carries_its_cast() {
+        let mut r = recorded();
+        r.expect_failure();
+        let err = r.finish(Outcome::Passed).unwrap_err();
+        assert!(matches!(err, Error::PassedButExpectedToFail(_)), "{err:?}");
+        assert_eq!(err.cast().unwrap().outcome(), Outcome::Passed);
+        assert!(err.to_string().contains("expected to fail"), "{err}");
+    }
+
+    #[test]
+    fn test_a_passed_cast_is_marked_passed_with_no_failing_step() {
+        let cast = passed();
+        assert_eq!(cast.outcome(), Outcome::Passed);
+        assert_eq!(cast.failed_step(), None);
+    }
+
+    #[test]
+    fn test_the_failing_step_shows_its_failure_on_screen_after_its_commands() {
+        let cast = failed_at_11().finish(Outcome::Failed).unwrap_err().cast().unwrap().clone();
+        let screen = shown(&cast);
+        let output = screen.find("next: edit").unwrap();
+        let failure = screen.find("✗ failed: When I run \"ctxloom init\"").expect(&screen);
+        assert!(output < failure, "{screen}");
+        assert!(screen.contains("assertion failed\r\n  left: 1\r\n right: 2\r\n"), "{screen}");
+    }
+
+    #[test]
+    fn test_steps_after_the_failing_one_did_not_run_and_are_not_marked() {
+        let cast = failed_at_11().finish(Outcome::Failed).unwrap_err().cast().unwrap().clone();
+        let labels: Vec<String> = markers(&cast).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels, ["Given an empty project", "When I run \"ctxloom init\""]);
+        assert!(markers(&cast).last().unwrap().0 < cast.duration());
+    }
+
+    #[test]
+    fn test_a_failure_with_no_known_step_marks_every_step_and_says_so_at_the_end() {
+        let cast = recorded().finish(Outcome::Failed).unwrap_err().cast().unwrap().clone();
+        assert_eq!(cast.failed_step(), None);
+        assert_eq!(markers(&cast).len(), 3);
+        assert!(shown(&cast).contains("✗ failed\x1b[0m\r\n"), "{}", shown(&cast));
+    }
+
+    #[test]
+    fn test_a_failed_scenario_with_nothing_recorded_still_yields_its_cast() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.failed_at(10, "no project").unwrap();
+        let err = r.finish(Outcome::Failed).unwrap_err();
+        assert!(shown(err.cast().unwrap()).contains("no project"));
+    }
+
+    #[test]
+    fn test_a_failure_at_an_unknown_step_is_refused() {
+        let mut r = recorded();
+        assert_eq!(r.failed_at(99, "x"), Err(Error::UnknownStep(99)));
     }
 
     #[test]

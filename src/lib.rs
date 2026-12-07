@@ -1,9 +1,10 @@
-//! popcorn-pickle: a passing scenario's real run, as an asciicast v2.
+//! popcorn-pickle: a scenario's real run, as an asciicast v2.
 //!
-//! Invariant: a cast exists only because the scenario it shows passed. The
+//! Invariant: a cast shows what the run really did, passing or failing. The
 //! [`capture::Recorder`] is fed what a real run did (the input of each
-//! step's command, the output it printed) and [`capture::Recorder::finish`]
-//! yields no cast for a scenario that did not pass. Nothing here runs a
+//! step's command, the output it printed). A failed run's cast is marked
+//! failed, and [`capture::Recorder::finish`] returns it inside an error
+//! unless the failure was expected (a deliberate demo). Nothing here runs a
 //! command or invents output; timing alone is synthesised, because a test
 //! run is instant. Declared secrets are removed, and a cast that could
 //! contain a secret is never produced ([`secret`]).
