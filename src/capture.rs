@@ -262,7 +262,7 @@ mod tests {
     }
 
     const CANARY: &str = "canary-secret-0123456789";
-    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real"; // gitleaks:allow
 
     /// No trace of `secret` in the cast: not in its rendered text, raw or
     /// JSON-escaped, and not in its output reassembled across events.

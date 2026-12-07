@@ -76,7 +76,7 @@ not:
 | `github-pat` | `github_pat_` then 20+ |
 | `github-ghp`, `-gho`, `-ghu`, `-ghs`, `-ghr` | `ghp_` (etc.) then 20+ |
 
-So prose may mention `sk-ant-` or a mask like `sk-ant-oat01-…`, but a
+So prose may mention `sk-ant-` or a mask like `sk-ant-oat01-…`, but a <!-- gitleaks:allow -->
 fake fixture token in a step is a failure until it is declared (then the
 step shows `«redacted»`).
 

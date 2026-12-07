@@ -18,7 +18,7 @@ use std::process::Command;
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 /// A made-up token, shaped like a Claude Code OAuth token.
-const TOKEN: &str = "sk-ant-oat01-DOGfoodDOGfood0123456789-made-up";
+const TOKEN: &str = "sk-ant-oat01-DOGfoodDOGfood0123456789-made-up"; // gitleaks:allow
 
 #[derive(World, Default)]
 struct Run {

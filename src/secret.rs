@@ -29,7 +29,7 @@ pub const REDACTED: &str = "«redacted»";
 pub const MIN_SECRET_CHARS: usize = 8;
 
 /// A run of this many characters of a declared secret, found anywhere in a
-/// cast, fails it: a printed prefix or suffix ("sk-ant-oat01-AbCdEfGh…") is
+/// cast, fails it: a printed prefix or suffix ("sk-ant-oat01-AbCdEfGh…") is <!-- gitleaks:allow -->
 /// a leak even though the whole value is not there. Windows are taken after
 /// a token pattern's public prefix, which every such token shares.
 pub const FRAGMENT_CHARS: usize = 12;
@@ -47,9 +47,9 @@ pub struct TokenPattern {
 /// Credential shapes no cast may contain, declared or not.
 ///
 /// - `anthropic`: `sk-ant-` then 8 or more token characters (API keys
-///   `sk-ant-api03-…`, Claude Code OAuth tokens `sk-ant-oat01-…`). The
+///   `sk-ant-api03-…`, Claude Code OAuth tokens `sk-ant-oat01-…`). The <!-- gitleaks:allow -->
 ///   tail minimum lets prose mention the bare prefix, or a mask such as
-///   `sk-ant-oat01-…`, but not a token or a revealing part of one.
+///   `sk-ant-oat01-…`, but not a token or a revealing part of one. <!-- gitleaks:allow -->
 /// - `github-*`: GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
 ///   `github_pat_`) with 20 or more token characters after the prefix.
 pub const TOKEN_PATTERNS: &[TokenPattern] = &[
@@ -400,7 +400,7 @@ mod tests {
     use crate::cast::{Event, Scenario};
 
     const CANARY: &str = "canary-secret-0123456789";
-    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real"; // gitleaks:allow
 
     fn secrets(values: &[&str]) -> Secrets {
         let mut s = Secrets::default();
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn test_the_public_prefix_of_a_declared_token_alone_is_no_fragment() {
-        let c = cast(&["using sk-ant-oat01-… from the environment\r\n"]);
+        let c = cast(&["using sk-ant-oat01-… from the environment\r\n"]); // gitleaks:allow
         assert_eq!(verify(&c, &secrets(&[TOKEN])), Ok(()));
     }
 
@@ -676,13 +676,13 @@ mod tests {
 
     #[test]
     fn test_the_bare_token_prefix_or_a_mask_is_not_a_token() {
-        let c = cast(&["set sk-ant- keys; yours is sk-ant-oat01-…\r\n"]);
+        let c = cast(&["set sk-ant- keys; yours is sk-ant-oat01-…\r\n"]); // gitleaks:allow
         assert_eq!(verify(&c, &Secrets::default()), Ok(()));
     }
 
     #[test]
     fn test_a_github_token_fails() {
-        let c = cast(&["ghp_FAKEfakeFAKEfake0123456789notreal\r\n"]);
+        let c = cast(&["ghp_FAKEfakeFAKEfake0123456789notreal\r\n"]); // gitleaks:allow
         assert_eq!(verify(&c, &Secrets::default()), Err((Place::Output(1), Leak::Token("github-ghp"))));
     }
 

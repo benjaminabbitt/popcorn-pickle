@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn test_write_under_refuses_a_cast_holding_a_token_and_writes_nothing() {
         let dir = scratch("token");
-        let token = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+        let token = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real"; // gitleaks:allow
         let cast = Cast {
             width: 80,
             height: 24,

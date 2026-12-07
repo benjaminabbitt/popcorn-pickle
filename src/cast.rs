@@ -58,7 +58,7 @@ pub struct Scenario {
 ///
 /// ```compile_fail
 /// fn smuggle(cast: &mut popcorn_pickle::cast::Cast) {
-///     cast.title = "sk-ant-oat01-FAKEfakeFAKEfake-not-real".into();
+///     cast.title = "sk-ant-oat01-FAKEfakeFAKEfake-not-real".into(); // gitleaks:allow
 /// }
 /// ```
 ///
