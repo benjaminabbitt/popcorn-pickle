@@ -1,6 +1,7 @@
-{"version":2,"width":100,"height":40,"title":"The text rendering says the same, with the source beside each value","duration":4.563,"gherkin":{"feature":"cli/engine.feature","scenario":"The text rendering says the same, with the source beside each value","tags":["doc","cast"]}}
+{"version":2,"width":100,"height":40,"title":"The text rendering says the same, with the source beside each value","duration":4.533,"gherkin":{"feature":"cli/engine.feature","scenario":"The text rendering says the same, with the source beside each value","tags":["doc","cast"]}}
 [0.0,"o","$ "]
 [0.0,"m","Given an initialized ctxloom project"]
+[0.0,"m","And a ctxloom daemon is serving for this home"]
 [0.0,"m","When I run \"ctxloom engine list --format text\""]
 [0.078,"o","c"]
 [0.15,"o","t"]
@@ -78,9 +79,8 @@
 [3.573,"o","  env: none (default)\r\n"]
 [3.603,"o","  approval_timeout: 5m (default)\r\n"]
 [3.633,"o","  auth: not-needed (default)\r\n"]
-[3.663,"o","ctxloom: warning: waiting for the ctxloom daemon to start\r\n"]
-[4.563,"o","$ "]
-[4.563,"m","Then the command succeeds"]
-[4.563,"m","And the output contains \"claude-code\""]
-[4.563,"m","And the output contains \"opencode\""]
-[4.563,"m","And the output contains \"runtime: host (default)\""]
+[4.533,"o","$ "]
+[4.533,"m","Then the command succeeds"]
+[4.533,"m","And the output contains \"claude-code\""]
+[4.533,"m","And the output contains \"opencode\""]
+[4.533,"m","And the output contains \"runtime: host (default)\""]

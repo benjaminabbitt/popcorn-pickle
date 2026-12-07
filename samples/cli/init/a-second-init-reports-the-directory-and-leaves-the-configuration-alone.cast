@@ -3,6 +3,7 @@
 [0.0,"m","Given an initialized ctxloom project"]
 [0.0,"m","And the file \".ctxloom/config.yaml\" contains \"schema_version: 9\""]
 [0.0,"m","And the environment variable \"CLAUDE_CODE_OAUTH_TOKEN\" is set to \"sk-ant-oat01-acceptance-fixture-not-real\""]
+[0.0,"m","And a ctxloom daemon is serving for this home"]
 [0.0,"m","When Alice runs setup again on a project that already has it:"]
 [0.078,"o","c"]
 [0.15,"o","t"]
