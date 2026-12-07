@@ -20,6 +20,6 @@ casts:
     rm -rf {{TOP}}/samples
     POPCORN_CASTS={{TOP}}/samples cargo test --manifest-path {{TOP}}/Cargo.toml --test recording
     find {{TOP}}/samples -name '*.cast' | while read -r cast; do
-        agg -q --theme github-dark --font-size 14 --speed 2 --idle-time-limit 2 \
+        agg -q --theme github-dark --font-size 28 --speed 2 --idle-time-limit 2 \
             --last-frame-duration 5 "$cast" "${cast%.cast}.gif"
     done

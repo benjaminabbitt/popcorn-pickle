@@ -8,8 +8,7 @@ It is for CLI and TUI applications only: it records terminal I/O, so it fits
 command-line tools and full-screen terminal apps, not GUI, web or API-only
 systems, where there is no terminal session to record.
 
-![A recorded scenario: it runs a fixture feature, then checks the cast that
-run wrote with find, head and jq](samples/features/recording/a-passing-scenario-becomes-a-cast-that-names-it-and-marks-its-steps.gif)
+<img src="samples/features/recording/a-passing-scenario-becomes-a-cast-that-names-it-and-marks-its-steps.gif" width="860" alt="A recorded scenario: it runs a fixture feature, then checks the cast that run wrote with find, head and jq">
 
 This crate records its own scenarios (`tests/features/recording.feature`).
 Above, sped up, is the GIF of
@@ -71,9 +70,7 @@ The crate knows no harness and no application.
 
 ## Failures
 
-![A recorded scenario: it runs a failing fixture with cargo, shows the exit
-code, finds the failed step in the cast's header and on its screen, then
-runs it again expecting the failure](samples/features/recording/a-failing-scenario-still-records-a-cast-marked-failed.gif)
+<img src="samples/features/recording/a-failing-scenario-still-records-a-cast-marked-failed.gif" width="860" alt="A recorded scenario: it runs a failing fixture with cargo, shows the exit code, finds the failed step in the cast's header and on its screen, then runs it again expecting the failure">
 
 A failed run is recorded up to the step that failed: that step's marker and
 commands, then a red `✗ failed: <step>` line and the harness's message (an
@@ -110,9 +107,7 @@ is swapped for `«redacted»` and the cast is still written. Printed in part
 and no cast is written. Values shaped like well-known tokens (`sk-ant-…`, <!-- gitleaks:allow -->
 `ghp_…`) fail a cast even when nobody declared them. <!-- gitleaks:allow -->
 
-![A recorded scenario: echo prints the token in DOGFOOD_TOKEN, and the
-recording shows «redacted» in its place; then a fixture that prints part of
-the token writes no cast](samples/features/recording/a-declared-secret-never-reaches-the-cast.gif)
+<img src="samples/features/recording/a-declared-secret-never-reaches-the-cast.gif" width="860" alt="A recorded scenario: echo prints the token in DOGFOOD_TOKEN, and the recording shows «redacted» in its place; then a fixture that prints part of the token writes no cast">
 
 Above, `echo "Printing the whole token: $DOGFOOD_TOKEN"` printed the real
 token; this scenario's own recorder declared it, so its recording shows
