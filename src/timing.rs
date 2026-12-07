@@ -19,6 +19,15 @@ pub struct Timing {
     pub output_cap: f64,
     /// From the last output to the next prompt.
     pub after_output: f64,
+    /// Every step holds the screen for at least this long after its marker
+    /// and its commands, so each step has a moment of its own on the seek
+    /// bar.
+    pub step_base: f64,
+    /// Added to a step's dwell for each word there is to read: its label
+    /// (keyword and text) and its commands' input and output.
+    pub step_per_word: f64,
+    /// No step dwells longer than this, however much it shows.
+    pub step_max: f64,
 }
 
 impl Default for Timing {
@@ -31,6 +40,16 @@ impl Default for Timing {
             line: 0.03,
             output_cap: 2.5,
             after_output: 0.9,
+            // A viewer glances at a step rather than reading it aloud: a
+            // short label ("Then the command succeeds", 4 words) holds for
+            // about a second (0.6 + 4 * 0.08 = 0.92 s), a step with a few
+            // lines of output for two or three, and the cap (reached at 43
+            // words) keeps a long output from stalling the cast; the output
+            // itself was already paced as it printed. Whole milliseconds, so
+            // the dwell adds no rounding of its own.
+            step_base: 0.6,
+            step_per_word: 0.08,
+            step_max: 4.0,
         }
     }
 }
@@ -54,6 +73,13 @@ impl Timing {
     /// when that would run past [`Timing::output_cap`].
     pub fn output_lines(&self, lines: usize) -> f64 {
         self.line.min(self.output_cap / lines.max(1) as f64)
+    }
+
+    /// How long a step holds the screen once it has played, for `words`
+    /// words to read: [`Timing::step_base`] plus [`Timing::step_per_word`]
+    /// each, at most [`Timing::step_max`].
+    pub fn dwell(&self, words: usize) -> f64 {
+        (self.step_base + self.step_per_word * words as f64).min(self.step_max)
     }
 }
 
@@ -98,5 +124,33 @@ mod tests {
         let t = Timing::default();
         let lines = 1000;
         assert!(t.output_lines(lines) * lines as f64 <= t.output_cap + 1e-9);
+    }
+
+    #[test]
+    fn test_dwell_with_no_words_is_the_base() {
+        let t = Timing::default();
+        assert_eq!(t.dwell(0), t.step_base);
+    }
+
+    #[test]
+    fn test_dwell_grows_by_the_per_word_delay() {
+        let t = Timing::default();
+        assert!((t.dwell(5) - (t.step_base + 5.0 * t.step_per_word)).abs() < 1e-9);
+        assert!(t.dwell(6) > t.dwell(5));
+    }
+
+    #[test]
+    fn test_dwell_is_capped() {
+        let t = Timing::default();
+        assert_eq!(t.dwell(10_000), t.step_max);
+    }
+
+    #[test]
+    fn test_default_dwell_is_whole_milliseconds_per_word() {
+        let t = Timing::default();
+        for words in 0..60 {
+            let ms = t.dwell(words) * 1000.0;
+            assert!((ms - ms.round()).abs() < 1e-6, "{words}: {ms}");
+        }
     }
 }

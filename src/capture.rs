@@ -66,11 +66,21 @@ impl Recorder {
         let mut clock = Clock { at: 0.0, events: Vec::new() };
         clock.show(Kind::Output, "$ ");
         for step in &self.steps {
-            clock.show(Kind::Marker, &format!("{} {}", step.keyword, step.text));
+            let label = format!("{} {}", step.keyword, step.text);
+            clock.show(Kind::Marker, &label);
+            let mut words = label.split_whitespace().count();
             for (_, input, output) in self.exchanges.iter().filter(|(k, ..)| *k == step.key) {
                 self.perform(&mut clock, input, output);
+                words += input.split_whitespace().count() + output.split_whitespace().count();
             }
+            // Hold the step on screen, so the next marker comes later and
+            // every step has a moment of its own.
+            clock.wait(self.timing.dwell(words));
         }
+        // Close after the last step's dwell: a player hides a marker that is
+        // not before the end, so the cast must end strictly after it. An
+        // empty output changes nothing on screen.
+        clock.show(Kind::Output, "");
         let rows = clock
             .events
             .iter()
@@ -216,17 +226,80 @@ mod tests {
     }
 
     #[test]
-    fn test_a_step_without_a_command_shares_its_time_with_the_next_step() {
+    fn test_every_step_has_its_own_strictly_later_marker_time() {
         let m = markers(&passed());
-        assert_eq!(m[0].0, m[1].0);
+        assert!(m.windows(2).all(|w| w[0].0 < w[1].0), "{m:?}");
+    }
+
+    #[test]
+    fn test_steps_without_commands_get_distinct_times_before_and_after_the_command() {
+        let mut steps = steps();
+        steps.insert(1, Step { key: 20, keyword: "And".into(), text: "a daemon".into() });
+        steps.push(Step { key: 21, keyword: "And".into(), text: "the output says so".into() });
+        let mut r = Recorder::new(scenario(), steps);
+        r.exchange(11, "ctxloom init --bare", "initialised\n").unwrap();
+        let m = markers(&r.finish(Outcome::Passed).unwrap().unwrap());
+        assert_eq!(m.len(), 5);
+        assert!(m.windows(2).all(|w| w[0].0 < w[1].0), "{m:?}");
+    }
+
+    #[test]
+    fn test_the_last_marker_is_strictly_before_the_end_of_the_cast() {
+        let cast = passed();
+        let last = markers(&cast).last().unwrap().0;
+        assert!(last < cast.duration(), "{last} vs {}", cast.duration());
+    }
+
+    #[test]
+    fn test_a_step_without_a_command_dwells_by_the_words_of_its_label() {
+        let m = markers(&passed());
+        // "Given an empty project": four words.
+        let dwell = Timing::default().dwell(4);
+        assert!((m[1].0 - m[0].0 - dwell).abs() < 1e-9, "{m:?}");
+    }
+
+    #[test]
+    fn test_a_step_with_more_words_dwells_longer_up_to_the_cap() {
+        let gap = |text: &str| {
+            let steps = vec![
+                Step { key: 1, keyword: "Given".into(), text: text.into() },
+                Step { key: 2, keyword: "When".into(), text: "I run it".into() },
+            ];
+            let mut r = Recorder::new(scenario(), steps);
+            r.exchange(2, "x", "").unwrap();
+            let m = markers(&r.finish(Outcome::Passed).unwrap().unwrap());
+            m[1].0 - m[0].0
+        };
+        let short = gap("a project");
+        let long = gap("a project with a daemon serving for this home and two engines");
+        let huge = gap(&"word ".repeat(500));
+        assert!(long > short, "{long} vs {short}");
+        assert!(huge > long, "{huge} vs {long}");
+        assert!((huge - Timing::default().step_max).abs() < 1e-9, "{huge}");
+    }
+
+    #[test]
+    fn test_a_command_step_dwells_by_the_words_of_its_input_and_output_too() {
+        let gap = |output: &str| {
+            let mut r = Recorder::new(scenario(), steps());
+            r.exchange(11, "ctxloom init", output).unwrap();
+            let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+            let prompt = cast.events.iter().rfind(|e| e.data == "$ ").unwrap().time;
+            markers(&cast)[2].0 - prompt
+        };
+        assert!(gap("one two three four five six") > gap("one"));
     }
 
     #[test]
     fn test_a_step_marker_precedes_the_typing_of_its_command() {
         let cast = passed();
         let at = markers(&cast)[1].0;
-        let first_output = cast.events.iter().find(|e| e.kind == Kind::Output).unwrap();
-        assert!(first_output.time >= at);
+        let first_typed = cast
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::Output && e.data == "c")
+            .unwrap();
+        assert!(first_typed.time > at);
     }
 
     #[test]
@@ -327,6 +400,12 @@ mod tests {
         let mut r = Recorder::new(scenario(), steps());
         r.exchange(11, "x", &"line\n".repeat(1000)).unwrap();
         let cast = r.finish(Outcome::Passed).unwrap().unwrap();
-        assert!(cast.duration() < 10.0, "{}", cast.duration());
+        let lines: Vec<_> = cast.events.iter().filter(|e| e.data == "line\r\n").collect();
+        let span = lines.last().unwrap().time - lines.first().unwrap().time;
+        assert!(span <= Timing::default().output_cap + 1e-9, "{span}");
+        // Typing, the cap, and at most one capped dwell per step.
+        let t = Timing::default();
+        let bound = 10.0 + 3.0 * t.step_max;
+        assert!(cast.duration() < bound, "{}", cast.duration());
     }
 }
