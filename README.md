@@ -1,6 +1,6 @@
 # popcorn-pickle
 
-Records a **passing** gherkin scenario's real test run as an
+Records a gherkin scenario's real test run, passing or failing, as an
 [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) (`.cast`),
 for playing in asciinema-player.
 
@@ -15,32 +15,87 @@ Above, sped up, is the GIF of
 
 ## The invariant
 
-**A cast exists only because the scenario it shows passed, and it shows what
-that run did.** `Recorder::finish(Outcome::Failed)` returns no cast. Nothing
-in this crate runs a command or writes output: the harness reports each
+**A cast shows what the run really did, passing or failing.** Nothing in
+this crate runs a command or writes output: the harness reports each
 command's input and the output the binary really printed. **Only timing is
-made up** (typing speed, pauses), because a test run is instant, **and
-declared secrets are removed; a cast that could contain a secret is never
-written.**
+made up** (typing speed, pauses), because a test run is instant.
+
+**A failure is an error unless it was expected.** A failed run's cast is
+marked failed, at the step that failed, and is still written, so you can see
+what went wrong; but `finish` returns it inside `Error::ScenarioFailed`, and
+the harness fails the run. A failure is recorded as a success only when the
+recorder was told to expect it (`Recorder::expect_failure()`): a deliberate
+failure, for a demo. Then a pass is the error.
+
+**Secrets never reach a cast.** Declared secrets are removed, and a cast
+that could contain a secret is never produced, whatever the outcome or the
+expectation.
 
 ## Use
 
-A harness (cucumber-rs, or any runner of gherkin) does four things:
+A harness (cucumber-rs, or any runner of gherkin) does these things:
 
 1. `Recorder::new(scenario, steps)`: the scenario's identity (feature path,
    name, tags, description) and its steps, each with a key of the harness's choosing.
-2. `recorder.secret(value)` for each secret the run could print (a token
+2. `recorder.expect_failure()` if the scenario is meant to fail (a demo).
+3. `recorder.secret(value)` for each secret the run could print (a token
    in its environment), at any time before `finish`.
-3. `recorder.exchange(step_key, input, output)` for each command a step ran.
-4. `recorder.finish(Outcome::Passed | Outcome::Failed)`. **Any `Err` must
-   fail the scenario**, `Error::SecretInCast` above all.
-5. On `Some(cast)`: `cast.write_under(dir)`. The path is
+4. `recorder.exchange(step_key, input, output)` for each command a step ran.
+5. If a step failed: `recorder.failed_at(step_key, message)`, with what the
+   harness reports about it (an assertion's message).
+6. `recorder.finish(Outcome::Passed | Outcome::Failed)`:
+   - `Ok(Some(cast))`: a pass, or a failure that was expected.
+   - `Err(Error::ScenarioFailed(cast))`: an unexpected failure.
+   - `Err(Error::PassedButExpectedToFail(cast))`: a pass that was meant to
+     fail.
+   - `Err(Error::SecretInCast { .. })` (and the other errors): no cast.
+
+   **Any `Err` must fail the scenario**, `Error::SecretInCast` above all.
+   `err.cast()` gives the cast an error still carries.
+7. Write the cast with `cast.write_under(dir)`. The path is
    `<feature without extension>/<scenario name slug>.cast`, from the
    scenario itself.
 
+`finish` still returns `Option<Cast>` on `Ok`, but it is always `Some`.
+
 The crate knows no harness and no application.
 
+## Failures
+
+![A recorded scenario: it runs a failing fixture with cargo, shows the exit
+code, finds the failed step in the cast's header and on its screen, then
+runs it again expecting the failure](samples/features/recording/a-failing-scenario-still-records-a-cast-marked-failed.gif)
+
+A failed run is recorded up to the step that failed: that step's marker and
+commands, then a red `✗ failed: <step>` line and the harness's message (an
+assertion's left and right, say). The steps after it did not run, so they
+have no marker. The header's `gherkin` object gains `"outcome": "failed"`
+and `"failed_step": "<Keyword> <step text>"` (without `failed_at`, only the
+outcome, every step is marked, and `✗ failed` closes the cast).
+
+This crate's own harness (`tests/recording.rs`) records failures in two
+ways:
+
+- **The `@expect-error` tag.** A scenario tagged `@expect-error` fails on
+  purpose, for a demo. Its failure is recorded and the run still passes;
+  if it passes, the run fails. Other scenarios in the same run must pass as
+  usual.
+- **The `--expect-error` flag.** For an ad-hoc run, it expects failure of
+  every scenario in that run:
+  `cargo test --test recording -- --input tests/fixtures/failing.feature --expect-error`.
+
+Without either, a failure fails the run (non-zero exit), and its cast is
+still written, so you can see what went wrong.
+
 ## Secrets
+
+![A recorded scenario: echo prints the token in DOGFOOD_TOKEN and the
+recording shows «redacted» in its place; then a fixture's cast is grepped
+for the token, and a run that prints part of it writes no cast](samples/features/recording/a-declared-secret-never-reaches-the-cast.gif)
+
+Above, the scenario's `echo "the token is $DOGFOOD_TOKEN"` printed the real
+token, and the next step checked that it did; the recording shows
+`«redacted»` in its place.
 
 A secret must never be in a cast in any form: not masked, not a prefix,
 not split across keystrokes, not escaped. Two layers, in `finish`:
@@ -111,7 +166,8 @@ What the check does not see, accepted as known risks:
 
 ## What a cast carries
 
-- One **marker** (`"m"` event) per step, labelled `<Keyword> <step text>`,
+- One **marker** (`"m"` event) per step that ran (in a failed run, up to
+  the failing step), labelled `<Keyword> <step text>`,
   at the moment that step begins: just before its command (if any) starts
   being typed. asciinema-player shows markers on its progress bar, and
   `seek({marker: i})` jumps to one.
@@ -124,8 +180,8 @@ What the check does not see, accepted as known risks:
   step_max)` (defaults 0.6 s, 0.12 s, 10 s). The cast closes with an empty
   output event after the last step's dwell.
 - The header holds `title` (the scenario name) and a `gherkin` object
-  (`feature`, `scenario`, `tags`, and `description` when the scenario has
-  one), which is not part of asciicast v2 (players ignore unknown header
+  (`feature`, `scenario`, `tags`, `description` when the scenario has
+  one, and `outcome` and `failed_step` when the run failed), which is not part of asciicast v2 (players ignore unknown header
   keys). A page reads it to join the cast to the rendered scenario.
 - `description` is the free text under the `Scenario:` line (its purpose
   and context, while the steps stay literal), for a page to show beside
@@ -133,7 +189,8 @@ What the check does not see, accepted as known risks:
   lines at either end and the indentation the lines share (spaces and
   tabs) are removed, relative indentation kept. It is redacted and checked
   like the name. With no description the key is absent, and the header is
-  byte-for-byte what it was before the field existed.
+  byte-for-byte what it was before the field existed; likewise a passing
+  run's header has no `outcome` or `failed_step`.
 - Output uses `\r\n`, as a terminal wants.
 
 Timing is deterministic: the same run renders the same cast.
