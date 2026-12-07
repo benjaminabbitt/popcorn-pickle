@@ -37,12 +37,11 @@ impl Cast {
     /// Write the cast at its scenario's path under `dir`, making the
     /// directories; the path written.
     ///
-    /// A cast holding a token-shaped string
-    /// ([`crate::secret::TOKEN_PATTERNS`]) is refused with
-    /// [`std::io::ErrorKind::InvalidData`] and nothing is written, even one
-    /// built or changed without [`crate::capture::Recorder::finish`]. The
-    /// secrets a recorder declared are not known here: they are checked in
-    /// `finish`, and a cast changed after it is unchecked for them.
+    /// A cast comes only from [`crate::capture::Recorder::finish`], which
+    /// checked it for declared secrets and token shapes, and cannot be
+    /// changed after. As a second check, a cast holding a token-shaped
+    /// string ([`crate::secret::TOKEN_PATTERNS`]) is refused here with
+    /// [`std::io::ErrorKind::InvalidData`] and nothing is written.
     pub fn write_under(&self, dir: &Path) -> std::io::Result<PathBuf> {
         crate::secret::verify(self, &crate::secret::Secrets::default()).map_err(|(place, leak)| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("no cast written: {leak} found in {place}"))

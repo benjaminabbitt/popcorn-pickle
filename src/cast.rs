@@ -28,16 +28,76 @@ pub struct Scenario {
     pub tags: Vec<String>,
 }
 
+/// A recorded cast. Only [`crate::capture::Recorder::finish`] makes one,
+/// after checking it for secrets, and it cannot be changed afterwards:
+/// read it through its accessors, write it with [`Cast::write_under`].
+///
+/// ```
+/// use popcorn_pickle::capture::{Outcome, Recorder, Step};
+/// use popcorn_pickle::cast::{Kind, Scenario};
+///
+/// let scenario = Scenario { feature: "cli/a.feature".into(), name: "A run".into(), tags: vec![] };
+/// let steps = vec![Step { key: 1, keyword: "When".into(), text: "I run it".into() }];
+/// let mut recorder = Recorder::new(scenario.clone(), steps);
+/// recorder.exchange(1, "true", "").unwrap();
+/// let cast = recorder.finish(Outcome::Passed).unwrap().unwrap();
+/// assert_eq!(cast.title(), "A run");
+/// assert_eq!(cast.scenario(), &scenario);
+/// assert_eq!((cast.width(), cast.height()), (100, 12));
+/// assert_eq!(cast.events()[1].kind, Kind::Marker);
+/// assert!(cast.duration() > 0.0);
+/// assert!(cast.render().starts_with("{"));
+/// ```
+///
+/// Its fields cannot be changed from outside the crate, so a checked cast
+/// stays checked:
+///
+/// ```compile_fail
+/// fn smuggle(cast: &mut popcorn_pickle::cast::Cast) {
+///     cast.title = "sk-ant-oat01-FAKEfakeFAKEfake-not-real".into();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn smuggle(cast: &mut popcorn_pickle::cast::Cast) {
+///     cast.events.clear();
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cast {
-    pub width: u16,
-    pub height: u16,
-    pub title: String,
-    pub scenario: Scenario,
-    pub events: Vec<Event>,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) title: String,
+    pub(crate) scenario: Scenario,
+    pub(crate) events: Vec<Event>,
 }
 
 impl Cast {
+    /// Terminal columns.
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Terminal rows.
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// The header's title: the scenario name, redacted.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Which scenario the cast shows, redacted.
+    pub fn scenario(&self) -> &Scenario {
+        &self.scenario
+    }
+
+    /// The events in order: output and markers.
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
     /// Seconds from start to the last event.
     pub fn duration(&self) -> f64 {
         self.events.last().map_or(0.0, |e| e.time)
