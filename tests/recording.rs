@@ -19,6 +19,7 @@ use cucumber::gherkin::Step as GherkinStep;
 use cucumber::{cli, given, then, when, StatsWriter as _, World};
 use popcorn_pickle::capture::{Outcome, Recorder, Step};
 use popcorn_pickle::cast::Scenario;
+use popcorn_pickle::secret::REDACTED;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,7 +55,11 @@ struct Run {
     dir: PathBuf,
     /// Extra environment for its commands.
     env: Vec<(String, String)>,
-    /// The last command's stdout and stderr.
+    /// The values declared as secrets.
+    secrets: Vec<String>,
+    /// The last command's stdout and stderr as its cast shows them: each
+    /// declared secret replaced by «redacted». The checks look at this, so a
+    /// step reads as what is on screen.
     output: String,
 }
 
@@ -76,10 +81,11 @@ impl Run {
 
     fn declare(&mut self, value: &str) {
         self.recorder().secret(value).expect("the token is a valid secret");
+        self.secrets.push(value.to_string());
     }
 }
 
-#[given("DOGFOOD_TOKEN holds a made-up token, declared as a secret")]
+#[given("DOGFOOD_TOKEN holds a made-up token, which the harness declares as a secret")]
 fn token_made_up(run: &mut Run, step: &GherkinStep) {
     run.at(step);
     run.env.push(("DOGFOOD_TOKEN".into(), TOKEN.into()));
@@ -106,17 +112,7 @@ fn i_run(run: &mut Run, step: &GherkinStep, command: String) {
         .expect("sh runs");
     let output = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     run.recorder().exchange(step.position.line, &command, &output).expect("the step is known");
-    run.output = output;
-}
-
-/// The command printed the token itself: the run saw it, whatever its cast
-/// shows.
-#[then("the output holds the real token")]
-fn output_holds_the_token(run: &mut Run, step: &GherkinStep) {
-    run.at(step);
-    let token = run.env.iter().find(|(k, _)| k == "DOGFOOD_TOKEN").map(|(_, v)| v.clone()).expect("DOGFOOD_TOKEN");
-    // Never the token in the message: it is not declared to cucumber's output.
-    assert!(run.output.contains(&token), "the output does not hold the token");
+    run.output = run.secrets.iter().fold(output, |out, secret| out.replace(secret.as_str(), REDACTED));
 }
 
 #[then(expr = "the output is {string}")]

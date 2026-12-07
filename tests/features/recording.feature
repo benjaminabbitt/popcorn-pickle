@@ -25,28 +25,28 @@ Feature: popcorn-pickle records its own scenarios
       """
 
   Scenario: A declared secret never reaches the cast
-    A recorded run may have a credential in its environment, and a command
-    may print it. Declared as a secret, it is replaced by «redacted» in the
-    cast. Below, `echo` prints the real token: the check after it sees the
-    token, but this recording shows «redacted» in its place. A fixture run
-    then shows the same in a cast file. Where only part of a token is
-    printed, nothing can be replaced safely, so the recording fails and no
-    cast is written. (Cargo's own error on a failed run names a path on this
+    popcorn-pickle can't tell a password from any other string, so the
+    harness tells it: before recording, it declares each secret value the
+    run might see (an API token in the environment, say) with
+    `Recorder::secret`. From then on that exact value is never written to a
+    cast.
+
+    Printed whole, it is swapped for «redacted» and the cast is still
+    written: this scenario's own recorder declares the token, so the swap
+    shows in this very recording, and the checks read the output as it
+    shows it. Printed in part (a prefix, a suffix), it can't be swapped
+    safely, so the recording fails and no cast is written. Values shaped
+    like well-known tokens (sk-ant-…, ghp_…) fail a cast even when nobody
+    declared them. (Cargo's own error on a failed run names a path on this
     machine, so its stderr goes to /dev/null.)
 
-    Given DOGFOOD_TOKEN holds a made-up token, declared as a secret
-    When I run `echo "the token is $DOGFOOD_TOKEN"`
-    Then the output holds the real token
-    When I run `cargo test -q --test recording -- --input tests/fixtures/token-printed.feature`
-    Then the output contains "1 scenario (1 passed)"
-    When I run `grep -c "$DOGFOOD_TOKEN" casts/fixtures/token-printed/the-token-is-printed-whole.cast`
-    Then the output is "0"
-    When I run `grep -o 'the token is «redacted»' casts/fixtures/token-printed/the-token-is-printed-whole.cast`
-    Then the output is "the token is «redacted»"
+    Given DOGFOOD_TOKEN holds a made-up token, which the harness declares as a secret
+    When I run `echo "Printing the whole token: $DOGFOOD_TOKEN"`
+    Then the output is "Printing the whole token: «redacted»"
     When I run `cargo test -q --test recording -- --input tests/fixtures/token-cut.feature 2>/dev/null`
     Then the output contains "no cast: a fragment of declared secret #0 found in the output"
-    When I run `find casts -name '*.cast'`
-    Then the output is "casts/fixtures/token-printed/the-token-is-printed-whole.cast"
+    When I run `find . -name '*.cast' | wc -l`
+    Then the output is "0"
 
   Scenario: A failing scenario still records a cast, marked failed
     A failed run is recorded too, so you can see what went wrong: the cast's

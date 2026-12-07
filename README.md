@@ -27,9 +27,9 @@ the harness fails the run. A failure is recorded as a success only when the
 recorder was told to expect it (`Recorder::expect_failure()`): a deliberate
 failure, for a demo. Then a pass is the error.
 
-**Secrets never reach a cast.** Declared secrets are removed, and a cast
-that could contain a secret is never produced, whatever the outcome or the
-expectation.
+**Secrets never reach a cast.** Values the harness declares as secret
+(see [Secrets](#secrets)) are removed, and a cast that could contain a
+secret is never produced, whatever the outcome or the expectation.
 
 ## Use
 
@@ -89,12 +89,21 @@ still written, so you can see what went wrong.
 
 ## Secrets
 
-![A recorded scenario: echo prints the token in DOGFOOD_TOKEN and the
-recording shows «redacted» in its place; then a fixture's cast is grepped
-for the token, and a run that prints part of it writes no cast](samples/features/recording/a-declared-secret-never-reaches-the-cast.gif)
+popcorn-pickle can't tell a password from any other string, so the harness
+tells it: before recording, it **declares** each secret value the run might
+see (an API token in the environment, say) with `recorder.secret(value)`.
+From then on that exact value is never written to a cast. Printed whole, it
+is swapped for `«redacted»` and the cast is still written. Printed in part
+(a prefix, a suffix), it can't be swapped safely, so the recording fails
+and no cast is written. Values shaped like well-known tokens (`sk-ant-…`, <!-- gitleaks:allow -->
+`ghp_…`) fail a cast even when nobody declared them. <!-- gitleaks:allow -->
 
-Above, the scenario's `echo "the token is $DOGFOOD_TOKEN"` printed the real
-token, and the next step checked that it did; the recording shows
+![A recorded scenario: echo prints the token in DOGFOOD_TOKEN, and the
+recording shows «redacted» in its place; then a fixture that prints part of
+the token writes no cast](samples/features/recording/a-declared-secret-never-reaches-the-cast.gif)
+
+Above, `echo "Printing the whole token: $DOGFOOD_TOKEN"` printed the real
+token; this scenario's own recorder declared it, so its recording shows
 `«redacted»` in its place.
 
 A secret must never be in a cast in any form: not masked, not a prefix,
