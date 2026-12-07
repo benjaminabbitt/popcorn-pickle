@@ -29,8 +29,17 @@ The crate knows no harness and no application.
 ## What a cast carries
 
 - One **marker** (`"m"` event) per step, labelled `<Keyword> <step text>`,
-  at the moment that step's command starts being typed. asciinema-player
-  shows markers on its progress bar, and `seek({marker: i})` jumps to one.
+  at the moment that step begins: just before its command (if any) starts
+  being typed. asciinema-player shows markers on its progress bar, and
+  `seek({marker: i})` jumps to one.
+- Every step has a **moment of its own**: marker times strictly increase,
+  and the last marker is strictly before the cast's end (the player hides a
+  marker at or after the end). After a step's marker and its commands, the
+  screen holds for a **dwell** scaled by what there is to read: the words of
+  the step's label and of its commands' input and output, at
+  `Timing::dwell(words)` = `min(step_base + step_per_word * words,
+  step_max)` (defaults 0.6 s, 0.08 s, 4 s). The cast closes with an empty
+  output event after the last step's dwell.
 - The header holds `title` (the scenario name) and a `gherkin` object
   (`feature`, `scenario`, `tags`), which is not part of asciicast v2 (players
   ignore unknown header keys). A page reads it to join the cast to the
