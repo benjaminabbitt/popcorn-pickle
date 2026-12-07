@@ -94,7 +94,10 @@ ways:
   `cargo test --test recording -- --input tests/fixtures/failing.feature --expect-error`.
 
 Without either, a failure fails the run (non-zero exit), and its cast is
-still written, so you can see what went wrong.
+still written, so you can see what went wrong. An expected failure must be
+a real step failing: a step that matches no definition (a typo) is skipped,
+not failed, and is always an error, even under `@expect-error` or
+`--expect-error`.
 
 ## Secrets
 
@@ -215,8 +218,8 @@ Timing is deterministic: the same run renders the same cast.
 
 ## Why "popcorn-pickle"?
 
-popcorn-pickle turns a passing [Gherkin](https://cucumber.io/docs/gherkin/)
-scenario into an [asciinema](https://asciinema.org) recording you can sit back
+popcorn-pickle turns a [Gherkin](https://cucumber.io/docs/gherkin/)
+scenario's run into an [asciinema](https://asciinema.org) recording you can sit back
 and watch. Hence the name, which is a double bill:
 
 - 🥒 **Pickle.** A gherkin is a small pickled cucumber.

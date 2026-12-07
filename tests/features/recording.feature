@@ -73,3 +73,14 @@ Feature: popcorn-pickle records its own scenarios
     When I run `cargo test -q --test recording -- --input tests/fixtures/expect-error.feature; echo "exit code $?"`
     Then the output contains "2 scenarios (1 passed, 1 failed)"
     And the output contains "exit code 0"
+
+  Scenario: A step with no definition is an error, even when failure is expected
+    A failure on purpose must be a real step failing. A step that matches no
+    definition (a typo, say) does not fail, it is skipped, so it is always
+    an error: the run exits non-zero even under @expect-error or
+    --expect-error. (Cargo's own error on a failed run names a path on this
+    machine, so its stderr goes to /dev/null.)
+
+    When I run `cargo test -q --test recording -- --input tests/fixtures/undefined-step.feature 2>/dev/null; echo "exit code $?"`
+    Then the output contains "a step matched no definition, so it was skipped"
+    And the output contains "exit code 1"

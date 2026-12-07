@@ -4,7 +4,8 @@
 //! A scenario tagged `@expect-error`, or every scenario of a run given
 //! `--expect-error`, fails on purpose (a demo): its failure is recorded and
 //! the run still passes, while its passing fails the run. Any other failure
-//! is recorded too, and fails the run.
+//! is recorded too, and fails the run. A step that matches no definition is
+//! skipped, not failed, and is always an error, expected or not.
 //!
 //! Casts go under `$POPCORN_CASTS` (`just casts` sets it to `samples/`), or
 //! `target/casts` by default. Each scenario runs its commands with `sh` in a
@@ -232,7 +233,21 @@ fn main() {
                         _ => Outcome::Failed,
                     };
                     let step_failed = matches!(finished, ScenarioFinished::StepFailed(..));
-                    match recorder.finish(outcome) {
+                    let result = recorder.finish(outcome);
+                    // A failure on purpose must be a step failing. A step that
+                    // matched no definition (a typo) was skipped, not failed:
+                    // always an error, expected or not. The cast shows how far
+                    // the run got.
+                    if matches!(finished, ScenarioFinished::StepSkipped) {
+                        if let Some(cast) = result.as_ref().ok().or_else(|| result.as_ref().err().and_then(|e| e.cast())) {
+                            cast.write_under(&casts_dir()).expect("the cast is written");
+                        }
+                        if let Err(e @ popcorn_pickle::capture::Error::SecretInCast { .. }) = &result {
+                            panic!("{e}");
+                        }
+                        panic!("a step matched no definition, so it was skipped: an error, even when failure is expected");
+                    }
+                    match result {
                         Ok(cast) => {
                             cast.write_under(&casts_dir()).expect("the cast is written");
                             if outcome == Outcome::Failed && step_failed {
