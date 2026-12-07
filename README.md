@@ -128,3 +128,28 @@ What the check does not see, accepted as known risks:
 - Output uses `\r\n`, as a terminal wants.
 
 Timing is deterministic: the same run renders the same cast.
+
+## Why "popcorn-pickle"?
+
+popcorn-pickle turns a passing [Gherkin](https://cucumber.io/docs/gherkin/)
+scenario into an [asciinema](https://asciinema.org) recording you can sit back
+and watch. Hence the name, which is a double bill:
+
+- 🥒 **Pickle.** A gherkin is a small pickled cucumber.
+  [Cucumber](https://cucumber.io) writes its scenarios in Gherkin, and when it
+  compiles one for running, it calls the result a
+  [*pickle*](https://github.com/cucumber/messages). Those pickles are what
+  this crate records.
+- 🍿 **Popcorn.** asciinema is "ASCII cinema", and you can't watch a movie
+  without popcorn.
+
+As for the pairing: in Texas, it's already on the menu. Movie theaters there
+have sold whole dill pickles at the concession stand, right next to the
+popcorn, since at least the 1950s. A 1954 *Dallas Morning News* piece noted a
+theater holding out against the "new trend", and a 1957 one traced the habit
+back to the state's German settlers
+([Garden & Gun](https://gardenandgun.com/the-strange-salty-joy-of-pickles-at-the-movies)).
+You'll find it in a few other states too, but Texas is still where it's at home
+([Tasting Table](https://www.tastingtable.com/2168112/pickles-popcorn-texas-movie-theater-food/)).
+
+So grab a pickle, grab some popcorn, and watch your tests pass.
