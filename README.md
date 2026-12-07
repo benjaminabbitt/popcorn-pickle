@@ -4,6 +4,15 @@ Records a **passing** gherkin scenario's real test run as an
 [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) (`.cast`),
 for playing in asciinema-player.
 
+![A recorded scenario: it runs a fixture feature, then checks the cast that
+run wrote with find, head and jq](samples/features/recording/a-passing-scenario-becomes-a-cast-that-names-it-and-marks-its-steps.gif)
+
+This crate records its own scenarios (`tests/features/recording.feature`).
+Above, sped up, is the GIF of
+[one of those casts](samples/features/recording/a-passing-scenario-becomes-a-cast-that-names-it-and-marks-its-steps.cast);
+`just casts` re-records them into `samples/` and renders the GIFs with
+[agg](https://github.com/asciinema/agg).
+
 ## The invariant
 
 **A cast exists only because the scenario it shows passed, and it shows what
