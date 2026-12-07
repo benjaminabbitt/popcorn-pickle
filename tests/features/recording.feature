@@ -2,8 +2,10 @@ Feature: popcorn-pickle records its own scenarios
   These scenarios are recorded by popcorn-pickle itself: each one becomes a
   cast in samples/. To show what a recording holds, each runs a small fixture
   feature through the same harness, with the cargo command you would type,
-  which writes its casts under casts/ (here, a scratch directory), and then
-  looks at those files with ordinary tools.
+  and then looks at the casts it wrote with ordinary tools. Each scenario's
+  commands run in a scratch directory, with POPCORN_CASTS set to its casts/,
+  so that is where a fixture's casts land (at the repo root, without it,
+  they go to target/casts/).
 
   Scenario: A passing scenario becomes a cast that names it and marks its steps
     A cast exists only because its scenario passed. Its header names the

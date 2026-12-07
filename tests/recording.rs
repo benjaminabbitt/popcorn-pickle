@@ -102,15 +102,27 @@ fn token_from_env(run: &mut Run, step: &GherkinStep) {
 #[when(regex = r"^I run `(.*)`$")]
 fn i_run(run: &mut Run, step: &GherkinStep, command: String) {
     run.at(step);
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .current_dir(&run.dir)
-        .env("POPCORN_CASTS", run.dir.join("casts"))
-        .envs(run.env.iter().map(|(k, v)| (k, v)))
-        .output()
-        .expect("sh runs");
-    let output = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    // One pipe for stdout and stderr, as a terminal has one screen: the
+    // output is recorded in the order it was printed.
+    let (mut reader, writer) = std::io::pipe().expect("a pipe");
+    let mut child = {
+        let mut sh = Command::new("sh");
+        sh.arg("-c")
+            .arg(&command)
+            .current_dir(&run.dir)
+            .env("POPCORN_CASTS", run.dir.join("casts"))
+            .envs(run.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(writer.try_clone().expect("a second writer"))
+            .stderr(writer);
+        // `sh` drops here, closing this process's writers, so the read
+        // below ends when the command's do.
+        sh.spawn().expect("sh runs")
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut bytes).expect("the command's output");
+    child.wait().expect("sh ends");
+    let output = String::from_utf8_lossy(&bytes).into_owned();
     run.recorder().exchange(step.position.line, &command, &output).expect("the step is known");
     run.output = run.secrets.iter().fold(output, |out, secret| out.replace(secret.as_str(), REDACTED));
 }

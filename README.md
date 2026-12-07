@@ -4,6 +4,10 @@ Records a gherkin scenario's real test run, passing or failing, as an
 [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) (`.cast`),
 for playing in asciinema-player.
 
+It is for CLI and TUI applications only: it records terminal I/O, so it fits
+command-line tools and full-screen terminal apps, not GUI, web or API-only
+systems, where there is no terminal session to record.
+
 ![A recorded scenario: it runs a fixture feature, then checks the cast that
 run wrote with find, head and jq](samples/features/recording/a-passing-scenario-becomes-a-cast-that-names-it-and-marks-its-steps.gif)
 
@@ -15,10 +19,17 @@ Above, sped up, is the GIF of
 
 ## The invariant
 
-**A cast shows what the run really did, passing or failing.** Nothing in
-this crate runs a command or writes output: the harness reports each
-command's input and the output the binary really printed. **Only timing is
-made up** (typing speed, pauses), because a test run is instant.
+**A cast shows what the run really did, passing or failing.** Everything
+recorded from the run is real I/O, except redaction: every command shown
+was actually run, exactly as shown, and every output is what it really
+printed (stdout and stderr in the order printed). No stand-in binaries or
+links, no paraphrased or staged text. Nothing in this crate runs a command
+or writes output: the harness reports each command's input and the output
+the binary really printed. **Only timing is made up** (typing speed,
+pauses), because a test run is instant, and **declared secrets become
+`«redacted»`**. popcorn-pickle draws only the frame: the `$ ` prompt, the
+step markers (labelled with the step text as written), and, in a failed
+run, the `✗ failed: <step>` line above the harness's real failure message.
 
 **A failure is an error unless it was expected.** A failed run's cast is
 marked failed, at the step that failed, and is still written, so you can see
