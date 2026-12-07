@@ -8,9 +8,11 @@
 //!
 //! Casts go under `$POPCORN_CASTS` (`just casts` sets it to `samples/`), or
 //! `target/casts` by default. Each scenario runs its commands with `sh` in a
-//! scratch directory holding a copy of `tests/fixtures`, where
-//! `dogfood` on the PATH is this harness again, so a scenario can run a
-//! fixture feature and look at the casts it wrote.
+//! scratch directory under `target/`, with `$POPCORN_CASTS` set to its
+//! `casts/`. A scenario runs a fixture feature the way a reader would, with
+//! `cargo test -q --test recording -- --input tests/fixtures/<name>.feature`
+//! (cargo finds this package above the scratch directory and runs the test
+//! from the package root), then looks at the casts that run wrote.
 
 use cucumber::event::{ScenarioFinished, StepError};
 use cucumber::gherkin::Step as GherkinStep;
@@ -94,14 +96,11 @@ fn token_from_env(run: &mut Run, step: &GherkinStep) {
 #[when(regex = r"^I run `(.*)`$")]
 fn i_run(run: &mut Run, step: &GherkinStep, command: String) {
     run.at(step);
-    let bin = run.dir.join("bin");
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let out = Command::new("sh")
         .arg("-c")
         .arg(&command)
         .current_dir(&run.dir)
-        .env("PATH", path)
-        .env("POPCORN_CASTS", "casts")
+        .env("POPCORN_CASTS", run.dir.join("casts"))
         .envs(run.env.iter().map(|(k, v)| (k, v)))
         .output()
         .expect("sh runs");
@@ -143,28 +142,23 @@ fn output_contains(run: &mut Run, step: &GherkinStep, expected: String) {
 /// to the directory the harness runs in.
 fn feature_path(path: Option<&Path>) -> String {
     let Some(path) = path else { return "unnamed.feature".into() };
-    let tests = Path::new(MANIFEST_DIR).join("tests");
     let cwd = std::env::current_dir().unwrap_or_default();
-    let relative = path.strip_prefix(&tests).or_else(|_| path.strip_prefix(&cwd)).unwrap_or(path);
+    // As given on the command line (`./tests/...` or `tests/...`), or absolute.
+    let path: PathBuf = path.components().filter(|c| *c != std::path::Component::CurDir).collect();
+    let path = path.strip_prefix(&cwd).unwrap_or(&path);
+    let tests = Path::new(MANIFEST_DIR).join("tests");
+    let relative = path.strip_prefix(&tests).or_else(|_| path.strip_prefix("tests")).unwrap_or(path);
     relative.to_string_lossy().into_owned()
 }
 
-/// A fresh directory for one scenario's commands: a copy of `fixtures/`, and
-/// `bin/dogfood` (this harness).
+/// A fresh directory for one scenario's commands, under `target/` so that
+/// `cargo` run there finds this package.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(MANIFEST_DIR)
         .join("target/dogfood")
         .join(format!("{}-{}", std::process::id(), popcorn_slug(name)));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("bin")).expect("scratch directory");
-    let exe = std::env::current_exe().expect("the harness's path");
-    std::os::unix::fs::symlink(exe, dir.join("bin/dogfood")).expect("link dogfood");
-    // Copied, not linked: cucumber's `--input` glob does not follow links.
-    std::fs::create_dir(dir.join("fixtures")).expect("fixtures directory");
-    for entry in std::fs::read_dir(Path::new(MANIFEST_DIR).join("tests/fixtures")).expect("tests/fixtures") {
-        let from = entry.expect("a fixture").path();
-        std::fs::copy(&from, dir.join("fixtures").join(from.file_name().expect("a name"))).expect("copy a fixture");
-    }
+    std::fs::create_dir_all(&dir).expect("scratch directory");
     dir
 }
 
