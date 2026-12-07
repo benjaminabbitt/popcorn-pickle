@@ -4,7 +4,9 @@
 //! with the scenario's outcome.
 
 use crate::cast::{Cast, Event, Kind, Scenario};
+use crate::secret::{Leak, Place, Refused, Secrets, MIN_SECRET_CHARS};
 use crate::timing::Timing;
+use std::fmt;
 
 /// Why a recording could not be made.
 #[derive(Debug, PartialEq, Eq)]
@@ -13,7 +15,35 @@ pub enum Error {
     UnknownStep(usize),
     /// The scenario passed but no command ran: there is nothing to show.
     NothingRecorded,
+    /// [`Recorder::secret`] was given fewer than [`MIN_SECRET_CHARS`]
+    /// characters: too short to redact without redacting ordinary text.
+    SecretTooShort,
+    /// [`Recorder::secret`] was given a value with a control character
+    /// (a line break, an escape): trim it before declaring it.
+    SecretUnprintable,
+    /// The cast built could contain a secret, so there is none. Names where
+    /// and what kind, never the text that matched. A harness must fail the
+    /// scenario on this, as on any error from [`Recorder::finish`].
+    SecretInCast { place: Place, leak: Leak },
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::UnknownStep(key) => write!(f, "an exchange named step {key}, which the recorder was not given"),
+            Error::NothingRecorded => write!(f, "the scenario passed but no command ran"),
+            Error::SecretTooShort => {
+                write!(f, "a secret must have at least {MIN_SECRET_CHARS} characters")
+            }
+            Error::SecretUnprintable => write!(f, "a secret must not contain control characters"),
+            Error::SecretInCast { place, leak } => {
+                write!(f, "no cast: {leak} found in {place}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// How the scenario ended; only a pass yields a cast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +68,31 @@ pub struct Recorder {
     steps: Vec<Step>,
     timing: Timing,
     exchanges: Vec<(usize, String, String)>,
+    secrets: Secrets,
 }
 
 impl Recorder {
     pub fn new(scenario: Scenario, steps: Vec<Step>) -> Recorder {
-        Recorder { scenario, steps, timing: Timing::default(), exchanges: Vec::new() }
+        Recorder {
+            scenario,
+            steps,
+            timing: Timing::default(),
+            exchanges: Vec::new(),
+            secrets: Secrets::default(),
+        }
+    }
+
+    /// A value that must never reach the cast (a token in the run's
+    /// environment). Declare it any time before [`Recorder::finish`]; it is
+    /// redacted from every input, output, step label and scenario field,
+    /// and the cast is checked for it. Refused, rather than redacting
+    /// ordinary text, if shorter than [`MIN_SECRET_CHARS`] characters or
+    /// carrying a control character.
+    pub fn secret(&mut self, value: &str) -> Result<(), Error> {
+        self.secrets.add(value).map_err(|refused| match refused {
+            Refused::TooShort => Error::SecretTooShort,
+            Refused::Unprintable => Error::SecretUnprintable,
+        })
     }
 
     /// A command a step ran: `input` as it was typed, `output` as the binary
@@ -56,6 +106,13 @@ impl Recorder {
     }
 
     /// The cast of a passed scenario; none for a failed one.
+    ///
+    /// Declared secrets are redacted from everything the cast is built from
+    /// before any timing is synthesised, and the built cast is verified as a
+    /// whole: if it could still hold a secret (a declared one in any form
+    /// looked for, a fragment of one, or a token-shaped string), the result
+    /// is [`Error::SecretInCast`] and there is no cast. A harness must fail
+    /// the scenario on any `Err`.
     pub fn finish(self, outcome: Outcome) -> Result<Option<Cast>, Error> {
         if outcome == Outcome::Failed {
             return Ok(None);
@@ -63,13 +120,27 @@ impl Recorder {
         if self.exchanges.is_empty() {
             return Err(Error::NothingRecorded);
         }
+        // Redact at the boundary: nothing below sees a declared secret, so
+        // keystrokes, line pacing and dwell can neither split one nor
+        // reveal its length.
+        let redact = |text: &str| self.secrets.redact(text);
+        let scenario = Scenario {
+            feature: redact(&self.scenario.feature),
+            name: redact(&self.scenario.name),
+            tags: self.scenario.tags.iter().map(|t| redact(t)).collect(),
+        };
+        let exchanges: Vec<(usize, String, String)> = self
+            .exchanges
+            .iter()
+            .map(|(key, input, output)| (*key, redact(input), redact(output)))
+            .collect();
         let mut clock = Clock { at: 0.0, events: Vec::new() };
         clock.show(Kind::Output, "$ ");
         for step in &self.steps {
-            let label = format!("{} {}", step.keyword, step.text);
+            let label = redact(&format!("{} {}", step.keyword, step.text));
             clock.show(Kind::Marker, &label);
             let mut words = label.split_whitespace().count();
-            for (_, input, output) in self.exchanges.iter().filter(|(k, ..)| *k == step.key) {
+            for (_, input, output) in exchanges.iter().filter(|(k, ..)| *k == step.key) {
                 self.perform(&mut clock, input, output);
                 words += input.split_whitespace().count() + output.split_whitespace().count();
             }
@@ -87,13 +158,17 @@ impl Recorder {
             .filter(|e| e.kind == Kind::Output)
             .map(|e| e.data.matches('\n').count())
             .sum::<usize>();
-        Ok(Some(Cast {
+        let cast = Cast {
             width: 100,
             height: (rows + 2).clamp(12, 40) as u16,
-            title: self.scenario.name.clone(),
-            scenario: self.scenario,
+            title: scenario.name.clone(),
+            scenario,
             events: clock.events,
-        }))
+        };
+        // Fail closed: a cast that could hold a secret is not returned.
+        crate::secret::verify(&cast, &self.secrets)
+            .map_err(|(place, leak)| Error::SecretInCast { place, leak })?;
+        Ok(Some(cast))
     }
 
     /// Type `input` after the prompt already shown, "print" `output`, and
@@ -161,6 +236,21 @@ mod tests {
         r
     }
 
+    const CANARY: &str = "canary-secret-0123456789";
+    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+
+    /// No trace of `secret` in the cast: not in its rendered text, raw or
+    /// JSON-escaped, and not in its output reassembled across events.
+    fn assert_absent(cast: &Cast, secret: &str) {
+        let rendered = cast.render();
+        let escaped = serde_json::to_string(secret).unwrap();
+        let escaped = &escaped[1..escaped.len() - 1];
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(escaped), "{rendered}");
+        assert!(!shown(cast).contains(secret));
+        assert!(!rendered.contains(&secret[..12]), "{rendered}");
+    }
+
     fn passed() -> Cast {
         recorded().finish(Outcome::Passed).unwrap().expect("a cast")
     }
@@ -179,6 +269,221 @@ mod tests {
             .filter(|e| e.kind == Kind::Output)
             .map(|e| e.data.as_str())
             .collect()
+    }
+
+    // --- secrets ---
+
+    #[test]
+    fn test_a_secret_in_a_typed_command_is_redacted_before_it_is_typed() {
+        let mut r = recorded();
+        r.secret(CANARY).unwrap();
+        r.exchange(12, &format!("login --token {CANARY}"), "ok\n").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, CANARY);
+        assert!(shown(&cast).contains("$ login --token «redacted»\r\nok\r\n"), "{}", shown(&cast));
+    }
+
+    #[test]
+    fn test_a_secret_in_output_is_redacted() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(TOKEN).unwrap();
+        r.exchange(11, "env", &format!("TOKEN={TOKEN}\nok\n")).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, TOKEN);
+        assert!(shown(&cast).contains("TOKEN=«redacted»\r\n"));
+    }
+
+    #[test]
+    fn test_a_secret_on_two_output_lines_is_redacted_on_both() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.exchange(11, "x", &format!("a {CANARY}\nb {CANARY}\n")).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(shown(&cast).matches("«redacted»").count(), 2);
+    }
+
+    #[test]
+    fn test_a_secret_wrapped_across_two_output_lines_yields_no_cast() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        let (a, b) = CANARY.split_at(10);
+        r.exchange(11, "x", &format!("{a}\n{b}\n")).unwrap();
+        assert!(matches!(r.finish(Outcome::Passed), Err(Error::SecretInCast { place: Place::Output(_), .. })));
+    }
+
+    #[test]
+    fn test_a_secret_in_a_step_label_is_redacted_and_not_counted_by_its_length() {
+        let mut steps = steps();
+        steps[0].text = format!("the token {CANARY}");
+        let mut r = Recorder::new(scenario(), steps);
+        r.secret(CANARY).unwrap();
+        r.exchange(11, "x", "").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(markers(&cast)[0].1, "Given the token «redacted»");
+    }
+
+    #[test]
+    fn test_a_secret_in_the_scenario_name_feature_or_tags_is_redacted() {
+        let scenario = Scenario {
+            feature: format!("cli/{CANARY}.feature"),
+            name: format!("Login with {CANARY}"),
+            tags: vec![CANARY.into()],
+        };
+        let mut r = Recorder::new(scenario, steps());
+        r.secret(CANARY).unwrap();
+        r.exchange(11, "x", "").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(cast.title, "Login with «redacted»");
+        assert_eq!(cast.scenario.name, "Login with «redacted»");
+        assert_eq!(cast.scenario.feature, "cli/«redacted».feature");
+        assert_eq!(cast.scenario.tags, ["«redacted»"]);
+        assert!(!cast.scenario.cast_path().to_string_lossy().contains("canary"));
+    }
+
+    #[test]
+    fn test_a_json_escaped_secret_in_output_is_redacted() {
+        let secret = r#"canary"quote\back-0123456789"#;
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(secret).unwrap();
+        let json = serde_json::json!({ "token": secret }).to_string();
+        r.exchange(11, "cat creds.json", &json).unwrap();
+        r.exchange(11, &format!("echo '{secret}'"), secret).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap().unwrap();
+        assert_absent(&cast, secret);
+        assert!(shown(&cast).contains(r#"{"token":"«redacted»"}"#), "{}", shown(&cast));
+    }
+
+    #[test]
+    fn test_a_secret_declared_after_its_exchange_is_still_redacted() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.exchange(11, "env", &format!("T={CANARY}")).unwrap();
+        r.secret(CANARY).unwrap();
+        assert_absent(&r.finish(Outcome::Passed).unwrap().unwrap(), CANARY);
+    }
+
+    #[test]
+    fn test_an_undeclared_token_in_output_yields_an_error_and_no_cast() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.exchange(11, "env", &format!("ANTHROPIC_API_KEY={TOKEN}\n")).unwrap();
+        assert!(matches!(
+            r.finish(Outcome::Passed),
+            Err(Error::SecretInCast { place: Place::Output(_), leak: Leak::Token("anthropic") })
+        ));
+    }
+
+    #[test]
+    fn test_a_printed_prefix_of_a_declared_secret_yields_no_cast() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.exchange(11, "whoami", &format!("token {}...\n", &CANARY[..16])).unwrap();
+        assert!(matches!(
+            r.finish(Outcome::Passed),
+            Err(Error::SecretInCast { leak: Leak::Fragment(0), .. })
+        ));
+    }
+
+    #[test]
+    fn test_a_declared_secret_that_never_appears_changes_nothing() {
+        let mut r = recorded();
+        r.secret(CANARY).unwrap();
+        r.secret(TOKEN).unwrap();
+        assert_eq!(r.finish(Outcome::Passed).unwrap().unwrap(), passed());
+    }
+
+    #[test]
+    fn test_the_redaction_reveals_nothing_of_the_secret_length() {
+        let run = |secret: &str| {
+            let mut steps = steps();
+            steps[0].text = format!("the token {secret}");
+            let mut r = Recorder::new(scenario(), steps);
+            r.secret(secret).unwrap();
+            r.exchange(11, &format!("login {secret}"), &format!("{secret}\n")).unwrap();
+            r.finish(Outcome::Passed).unwrap().unwrap()
+        };
+        // Same cast, timing and size included, whatever the length.
+        assert_eq!(run("abcdefgh").render(), run(TOKEN).render());
+    }
+
+    #[test]
+    fn test_a_too_short_or_empty_secret_is_refused() {
+        let mut r = recorded();
+        assert_eq!(r.secret(""), Err(Error::SecretTooShort));
+        assert_eq!(r.secret("short"), Err(Error::SecretTooShort));
+        assert_eq!(r.secret("token\n0123456789"), Err(Error::SecretUnprintable));
+    }
+
+    #[test]
+    fn test_a_failed_scenario_with_a_secret_still_yields_no_cast_and_no_error() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.exchange(11, "env", TOKEN).unwrap();
+        assert_eq!(r.finish(Outcome::Failed), Ok(None));
+    }
+
+    #[test]
+    fn test_errors_never_show_the_secret_in_display_or_debug() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.exchange(11, "x", &format!("{}\n", &CANARY[..16])).unwrap();
+        let fragment = r.finish(Outcome::Passed).unwrap_err();
+        let mut r = Recorder::new(scenario(), steps());
+        r.exchange(11, "x", TOKEN).unwrap();
+        let token = r.finish(Outcome::Passed).unwrap_err();
+        let refused = recorded().secret("tiny-pw").unwrap_err();
+        for e in [fragment, token, refused] {
+            for text in [format!("{e}"), format!("{e:?}"), format!("{e:#?}")] {
+                for secret in [CANARY, TOKEN, "tiny-pw"] {
+                    assert!(!text.contains(&secret[..7]), "{text}");
+                }
+                assert!(!text.contains("oat01"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_secret_anywhere_in_random_runs_never_reaches_a_cast() {
+        // Property: whatever surrounds or splits it, a declared secret is
+        // either redacted or there is no cast.
+        let mut seed: u64 = 42;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n
+        };
+        let (mut casts, mut refused) = (0, 0);
+        let alphabet: Vec<char> = "ab \n-_\"\\\u{1b}[m".chars().collect();
+        for round in 0..300 {
+            let secret = if round % 2 == 0 { CANARY } else { TOKEN };
+            let noise = |below: &mut dyn FnMut(usize) -> usize| -> String {
+                (0..below(8)).map(|_| alphabet[below(alphabet.len())]).collect()
+            };
+            // The secret whole, or cut by noise.
+            let cut = below(secret.len() + 1);
+            let body = if below(3) == 0 {
+                format!("{}{}{}", &secret[..cut], noise(&mut below), &secret[cut..])
+            } else {
+                secret.to_string()
+            };
+            let text = format!("{}{}{}", noise(&mut below), body, noise(&mut below));
+            let mut r = Recorder::new(scenario(), steps());
+            r.secret(secret).unwrap();
+            match below(3) {
+                0 => r.exchange(11, &text, "").unwrap(),
+                1 => r.exchange(11, "x", &text).unwrap(),
+                _ => r.exchange(11, "x", &serde_json::json!({ "t": text }).to_string()).unwrap(),
+            }
+            match r.finish(Outcome::Passed) {
+                Ok(Some(cast)) => {
+                    assert_absent(&cast, secret);
+                    casts += 1;
+                }
+                Err(Error::SecretInCast { .. }) => refused += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        // Both ways out were exercised.
+        assert!(casts > 100 && refused > 10, "{casts} casts, {refused} refused");
     }
 
     #[test]

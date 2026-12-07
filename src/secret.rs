@@ -1,0 +1,685 @@
+//! Keeping secrets out of casts.
+//!
+//! A harness declares each secret its run could print (an OAuth token in the
+//! environment, an API key). Two layers keep one out of a cast:
+//!
+//! 1. **Redaction**, at the boundary: every declared secret, in each
+//!    encoding listed by [`Secrets::add`], is replaced by the fixed
+//!    [`REDACTED`] marker in every input, output, step label and scenario
+//!    field before any timing is synthesised. Keystroke splitting, line
+//!    pacing and dwell are computed from redacted text, so none of them can
+//!    fragment a secret past the redactor or reveal its length.
+//! 2. **Verification**, fail-closed: the built cast is scanned as a whole
+//!    (its output reassembled across events, with and without terminal
+//!    control sequences; every marker label; the title and header fields;
+//!    its path; and the rendered asciicast text). If any declared secret, a
+//!    long fragment of one, or a token-shaped string ([`TOKEN_PATTERNS`])
+//!    is found, there is no cast: the caller gets the [`Place`] and the
+//!    [`Leak`] kind, never the text that matched.
+
+use crate::cast::{Cast, Kind};
+use std::fmt;
+
+/// What a redacted secret becomes. Fixed: it says nothing about the
+/// secret's length, prefix or kind.
+pub const REDACTED: &str = "«redacted»";
+
+/// The fewest characters a declared secret may have. A shorter value would
+/// redact ordinary text (and is no secret worth the name); it is refused.
+pub const MIN_SECRET_CHARS: usize = 8;
+
+/// A run of this many characters of a declared secret, found anywhere in a
+/// cast, fails it: a printed prefix or suffix ("sk-ant-oat01-AbCdEfGh…") is
+/// a leak even though the whole value is not there. Windows are taken after
+/// a token pattern's public prefix, which every such token shares.
+pub const FRAGMENT_CHARS: usize = 12;
+
+/// A token shape: `prefix` followed by at least `min_tail` characters of
+/// `[A-Za-z0-9_-]`. Found anywhere in a cast, declared or not, it fails it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenPattern {
+    /// Named in errors in place of what matched.
+    pub name: &'static str,
+    pub prefix: &'static str,
+    pub min_tail: usize,
+}
+
+/// Credential shapes no cast may contain, declared or not.
+///
+/// - `anthropic`: `sk-ant-` then 8 or more token characters (API keys
+///   `sk-ant-api03-…`, Claude Code OAuth tokens `sk-ant-oat01-…`). The
+///   tail minimum lets prose mention the bare prefix, or a mask such as
+///   `sk-ant-oat01-…`, but not a token or a revealing part of one.
+/// - `github-*`: GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+///   `github_pat_`) with 20 or more token characters after the prefix.
+pub const TOKEN_PATTERNS: &[TokenPattern] = &[
+    TokenPattern { name: "anthropic", prefix: "sk-ant-", min_tail: 8 },
+    TokenPattern { name: "github-pat", prefix: "github_pat_", min_tail: 20 },
+    TokenPattern { name: "github-ghp", prefix: "ghp_", min_tail: 20 },
+    TokenPattern { name: "github-gho", prefix: "gho_", min_tail: 20 },
+    TokenPattern { name: "github-ghu", prefix: "ghu_", min_tail: 20 },
+    TokenPattern { name: "github-ghs", prefix: "ghs_", min_tail: 20 },
+    TokenPattern { name: "github-ghr", prefix: "ghr_", min_tail: 20 },
+];
+
+/// Where in a cast a secret was found. Indexes, never content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Title,
+    /// The header's `gherkin.feature`.
+    Feature,
+    /// The header's `gherkin.scenario`.
+    Scenario,
+    /// The header's `gherkin.tags[i]`.
+    Tag(usize),
+    /// The label of the marker at this event index.
+    Marker(usize),
+    /// The output, reassembled across events; the event index where the
+    /// match begins.
+    Output(usize),
+    /// The path the cast would be written at.
+    Path,
+    /// The rendered asciicast text, at this line (0 is the header).
+    Rendered(usize),
+}
+
+/// What was found. Indexes and pattern names, never content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leak {
+    /// The declared secret at this index (declaration order), in one of
+    /// its encodings.
+    Declared(usize),
+    /// [`FRAGMENT_CHARS`] or more characters of the declared secret at
+    /// this index.
+    Fragment(usize),
+    /// A string of the [`TOKEN_PATTERNS`] shape of this name.
+    Token(&'static str),
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Title => write!(f, "the title"),
+            Place::Feature => write!(f, "the header's feature"),
+            Place::Scenario => write!(f, "the header's scenario name"),
+            Place::Tag(i) => write!(f, "the header's tag {i}"),
+            Place::Marker(i) => write!(f, "the marker at event {i}"),
+            Place::Output(i) => write!(f, "the output from event {i}"),
+            Place::Path => write!(f, "the cast's path"),
+            Place::Rendered(i) => write!(f, "line {i} of the rendered cast"),
+        }
+    }
+}
+
+impl fmt::Display for Leak {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Leak::Declared(i) => write!(f, "declared secret #{i}"),
+            Leak::Fragment(i) => write!(f, "a fragment of declared secret #{i}"),
+            Leak::Token(name) => write!(f, "a token shaped like {name}"),
+        }
+    }
+}
+
+/// Why a value was refused as a secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    TooShort,
+    Unprintable,
+}
+
+/// One declared secret and what is searched for.
+struct Secret {
+    /// Encodings to redact and to look for: the raw value first.
+    forms: Vec<String>,
+    /// Windows of [`FRAGMENT_CHARS`] characters to look for.
+    fragments: Vec<String>,
+    /// The value as [`crate::sink`]'s path slug would spell it, if long
+    /// enough to look for.
+    slug: Option<String>,
+}
+
+/// The declared secrets. Its `Debug` shows how many, never a value.
+#[derive(Default)]
+pub(crate) struct Secrets {
+    declared: Vec<Secret>,
+}
+
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secrets({} declared)", self.declared.len())
+    }
+}
+
+impl Secrets {
+    /// Declare `value`. Redacted in these encodings: the raw value; its
+    /// JSON-escaped form and that escaped again (a secret inside JSON
+    /// output, and that JSON inside a JSON string); and its base64 forms,
+    /// standard and URL-safe, at each of the three byte alignments (the
+    /// characters that depend on the secret's bytes alone), as an
+    /// `Authorization: Basic` header or a debug dump would print it.
+    pub(crate) fn add(&mut self, value: &str) -> Result<(), Refused> {
+        if value.chars().count() < MIN_SECRET_CHARS {
+            return Err(Refused::TooShort);
+        }
+        // Lines are split and `\n` becomes `\r\n` on the way into a cast,
+        // and a terminal acts on control characters: a value carrying one
+        // could reach the cast in a form not looked for.
+        if value.chars().any(char::is_control) {
+            return Err(Refused::Unprintable);
+        }
+        let once = json_escape(value);
+        let twice = json_escape(&once);
+        let mut forms = vec![value.to_string(), once, twice];
+        for alphabet in [STD, URL] {
+            for align in 0..3 {
+                let mut bytes = vec![0u8; align];
+                bytes.extend_from_slice(value.as_bytes());
+                let encoded = base64(&bytes, alphabet);
+                // Characters whose six bits all come from the value.
+                let start = (8 * align).div_ceil(6);
+                let end = (8 * (align + value.len())) / 6;
+                forms.push(encoded[start..end].to_string());
+            }
+        }
+        let mut unique = Vec::new();
+        for form in forms {
+            if !form.is_empty() && !unique.contains(&form) {
+                unique.push(form);
+            }
+        }
+        // Fragments of what is secret: after a token pattern's prefix,
+        // which every token of that kind shares.
+        let body = TOKEN_PATTERNS
+            .iter()
+            .find_map(|p| value.strip_prefix(p.prefix))
+            .unwrap_or(value);
+        let chars: Vec<char> = body.chars().collect();
+        let fragments = if chars.len() < MIN_SECRET_CHARS {
+            Vec::new()
+        } else {
+            let width = FRAGMENT_CHARS.min(chars.len());
+            chars.windows(width).map(|w| w.iter().collect()).collect()
+        };
+        let slug = crate::sink::slug(value);
+        let slug = (slug.chars().count() >= MIN_SECRET_CHARS).then_some(slug);
+        self.declared.push(Secret { forms: unique, fragments, slug });
+        Ok(())
+    }
+
+    /// `text` with every declared secret's every form replaced by
+    /// [`REDACTED`], longest form first, so a secret that contains another
+    /// is replaced whole.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let mut forms: Vec<&str> =
+            self.declared.iter().flat_map(|s| s.forms.iter().map(String::as_str)).collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        let mut text = text.to_string();
+        for form in forms {
+            if text.contains(form) {
+                text = text.replace(form, REDACTED);
+            }
+        }
+        text
+    }
+
+    /// The first leak in `text`, and the byte where it begins.
+    fn find(&self, text: &str) -> Option<(usize, Leak)> {
+        for (i, secret) in self.declared.iter().enumerate() {
+            for form in &secret.forms {
+                if let Some(at) = text.find(form.as_str()) {
+                    return Some((at, Leak::Declared(i)));
+                }
+            }
+            for fragment in &secret.fragments {
+                if let Some(at) = text.find(fragment.as_str()) {
+                    return Some((at, Leak::Fragment(i)));
+                }
+            }
+        }
+        find_token(text)
+    }
+}
+
+/// The first token-shaped string in `text`.
+fn find_token(text: &str) -> Option<(usize, Leak)> {
+    for pattern in TOKEN_PATTERNS {
+        for (at, _) in text.match_indices(pattern.prefix) {
+            let tail = text[at + pattern.prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .count();
+            if tail >= pattern.min_tail {
+                return Some((at, Leak::Token(pattern.name)));
+            }
+        }
+    }
+    None
+}
+
+/// `text` as it would sit inside a JSON string, without the quotes.
+fn json_escape(text: &str) -> String {
+    let quoted = serde_json::to_string(text).expect("a string serialises");
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Text and, for each of its bytes, the index of the event it came from.
+#[derive(Default)]
+struct Joined {
+    text: String,
+    owner: Vec<usize>,
+}
+
+impl Joined {
+    fn push(&mut self, event: usize, c: char) {
+        self.text.push(c);
+        self.owner.extend(std::iter::repeat_n(event, c.len_utf8()));
+    }
+}
+
+/// The output events' data, in order: as recorded, and as a terminal
+/// shows it, with escape sequences and control characters (line breaks
+/// too) dropped, so text a terminal draws as one run is searched as one.
+fn reassemble(cast: &Cast) -> (Joined, Joined) {
+    let mut raw = Joined::default();
+    let mut seen = Joined::default();
+    let chars = cast
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == Kind::Output)
+        .flat_map(|(i, e)| e.data.chars().map(move |c| (i, c)));
+    let mut state = Escape::None;
+    for (i, c) in chars {
+        raw.push(i, c);
+        state = match (state, c) {
+            (Escape::None, '\u{1b}') => Escape::Start,
+            (Escape::None, c) => {
+                if !c.is_control() {
+                    seen.push(i, c);
+                }
+                Escape::None
+            }
+            (Escape::Start, '[') => Escape::Csi,
+            (Escape::Start, ']' | 'P' | 'X' | '^' | '_') => Escape::Text,
+            (Escape::Start, _) => Escape::None,
+            (Escape::Csi, '@'..='~') => Escape::None,
+            (Escape::Csi, _) => Escape::Csi,
+            (Escape::Text, '\u{7}') => Escape::None,
+            (Escape::Text, '\u{1b}') => Escape::TextEsc,
+            (Escape::Text, _) => Escape::Text,
+            (Escape::TextEsc, '\\') => Escape::None,
+            (Escape::TextEsc, _) => Escape::Text,
+        };
+    }
+    (raw, seen)
+}
+
+/// Where a terminal is within an escape sequence.
+#[derive(Clone, Copy)]
+enum Escape {
+    None,
+    /// After ESC.
+    Start,
+    /// A control sequence, to its final byte.
+    Csi,
+    /// A string (OSC, DCS, ...), to BEL or ESC \\.
+    Text,
+    /// ESC inside a string.
+    TextEsc,
+}
+
+const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// `bytes` in base64 over `alphabet`, unpadded.
+fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(char::from(alphabet[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// Fail-closed: `Ok` only if no declared secret, fragment of one, or
+/// token-shaped string is anywhere in `cast`.
+pub(crate) fn verify(cast: &Cast, secrets: &Secrets) -> Result<(), (Place, Leak)> {
+    let mut fields = vec![
+        (Place::Title, cast.title.as_str()),
+        (Place::Feature, cast.scenario.feature.as_str()),
+        (Place::Scenario, cast.scenario.name.as_str()),
+    ];
+    fields.extend(cast.scenario.tags.iter().enumerate().map(|(i, t)| (Place::Tag(i), t.as_str())));
+    fields.extend(
+        cast.events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == Kind::Marker)
+            .map(|(i, e)| (Place::Marker(i), e.data.as_str())),
+    );
+    for (place, text) in fields {
+        if let Some((_, leak)) = secrets.find(text) {
+            return Err((place, leak));
+        }
+    }
+    let (raw, seen) = reassemble(cast);
+    for joined in [raw, seen] {
+        if let Some((at, leak)) = secrets.find(&joined.text) {
+            return Err((Place::Output(joined.owner[at]), leak));
+        }
+    }
+    // The file name is the scenario name slugged: lower-cased, with
+    // punctuation collapsed, which can spell a secret the name did not.
+    let path = cast.scenario.cast_path().to_string_lossy().to_lowercase();
+    if let Some((_, leak)) = secrets.find(&path) {
+        return Err((Place::Path, leak));
+    }
+    for (i, secret) in secrets.declared.iter().enumerate() {
+        if secret.slug.as_deref().is_some_and(|slug| path.contains(slug)) {
+            return Err((Place::Path, Leak::Declared(i)));
+        }
+    }
+    let rendered = cast.render();
+    if let Some((at, leak)) = secrets.find(&rendered) {
+        return Err((Place::Rendered(rendered[..at].matches('\n').count()), leak));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cast::{Event, Scenario};
+
+    const CANARY: &str = "canary-secret-0123456789";
+    const TOKEN: &str = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+
+    fn secrets(values: &[&str]) -> Secrets {
+        let mut s = Secrets::default();
+        for v in values {
+            s.add(v).unwrap();
+        }
+        s
+    }
+
+    fn cast(outputs: &[&str]) -> Cast {
+        let mut events = vec![Event { time: 0.0, kind: Kind::Marker, data: "Given a step".into() }];
+        for (i, o) in outputs.iter().enumerate() {
+            events.push(Event { time: 0.1 * (i + 1) as f64, kind: Kind::Output, data: o.to_string() });
+        }
+        Cast {
+            width: 100,
+            height: 12,
+            title: "A scenario".into(),
+            scenario: Scenario {
+                feature: "cli/a.feature".into(),
+                name: "A scenario".into(),
+                tags: vec!["cast".into()],
+            },
+            events,
+        }
+    }
+
+    /// A small deterministic generator: no dependency for a property test.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    #[test]
+    fn test_base64_matches_known_encodings() {
+        assert_eq!(base64(b"hello", STD), "aGVsbG8");
+        assert_eq!(base64(b"user:pass", STD), "dXNlcjpwYXNz");
+        assert_eq!(base64(&[0xfb, 0xff], STD), "+/8");
+        assert_eq!(base64(&[0xfb, 0xff], URL), "-_8");
+    }
+
+    // --- declaring ---
+
+    #[test]
+    fn test_a_value_shorter_than_the_minimum_is_refused() {
+        let mut s = Secrets::default();
+        assert_eq!(s.add(""), Err(Refused::TooShort));
+        assert_eq!(s.add("1234567"), Err(Refused::TooShort));
+        assert_eq!(s.add("12345678"), Ok(()));
+    }
+
+    #[test]
+    fn test_the_minimum_counts_characters_not_bytes() {
+        assert_eq!(Secrets::default().add("ééééééé"), Err(Refused::TooShort));
+    }
+
+    #[test]
+    fn test_a_value_with_a_control_character_is_refused() {
+        let mut s = Secrets::default();
+        assert_eq!(s.add("canary-secret\n0123"), Err(Refused::Unprintable));
+        assert_eq!(s.add("canary-secret\u{1b}0123"), Err(Refused::Unprintable));
+    }
+
+    #[test]
+    fn test_secrets_debug_shows_a_count_never_a_value() {
+        let shown = format!("{:?}", secrets(&[CANARY]));
+        assert!(!shown.contains("canary"), "{shown}");
+        assert!(shown.contains('1'), "{shown}");
+    }
+
+    // --- redacting ---
+
+    #[test]
+    fn test_redact_replaces_the_raw_value_with_the_marker() {
+        let s = secrets(&[CANARY]);
+        assert_eq!(s.redact(&format!("token={CANARY}; again {CANARY}")), "token=«redacted»; again «redacted»");
+    }
+
+    #[test]
+    fn test_redact_leaves_text_without_a_secret_unchanged() {
+        assert_eq!(secrets(&[CANARY]).redact("nothing to see"), "nothing to see");
+    }
+
+    #[test]
+    fn test_the_marker_is_the_same_whatever_the_secret_length() {
+        let short = secrets(&["abcdefgh"]).redact("x abcdefgh y");
+        let long = secrets(&[TOKEN]).redact(&format!("x {TOKEN} y"));
+        assert_eq!(short, long);
+        assert_eq!(short, format!("x {REDACTED} y"));
+        assert!(!REDACTED.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn test_redact_covers_the_json_escaped_form() {
+        let secret = r#"canary"quote\back-0123"#;
+        let s = secrets(&[secret]);
+        let json = serde_json::to_string(&serde_json::json!({ "token": secret })).unwrap();
+        let out = s.redact(&json);
+        assert_eq!(out, r#"{"token":"«redacted»"}"#);
+        let twice = serde_json::to_string(&json).unwrap();
+        assert!(!s.redact(&twice).contains("canary"), "{}", s.redact(&twice));
+    }
+
+    #[test]
+    fn test_redact_covers_base64_at_every_alignment() {
+        let s = secrets(&[CANARY]);
+        for prefix in ["", "u", "us", "use", "user:"] {
+            for alphabet in [STD, URL] {
+                let encoded = base64(format!("{prefix}{CANARY}").as_bytes(), alphabet);
+                let out = s.redact(&encoded);
+                assert!(out.contains(REDACTED), "{prefix}: {out}");
+                // What is left encodes at most the bits beside the secret.
+                assert!(out.len() < REDACTED.len() + 12, "{prefix}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_redact_prefers_the_longer_of_overlapping_secrets() {
+        let s = secrets(&["canary-secret", CANARY]);
+        assert_eq!(s.redact(CANARY), REDACTED);
+    }
+
+    // --- verifying ---
+
+    #[test]
+    fn test_a_clean_cast_verifies() {
+        assert_eq!(verify(&cast(&["$ ", "ls\r\n", "a b\r\n"]), &secrets(&[CANARY, TOKEN])), Ok(()));
+    }
+
+    #[test]
+    fn test_a_declared_secret_in_one_output_event_fails() {
+        let c = cast(&["$ ", &format!("got {CANARY}\r\n")]);
+        assert_eq!(verify(&c, &secrets(&[CANARY])), Err((Place::Output(2), Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_declared_secret_typed_one_keystroke_per_event_fails() {
+        let mut outputs = vec!["$ ".to_string()];
+        outputs.extend(CANARY.chars().map(|c| c.to_string()));
+        let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        assert_eq!(verify(&cast(&refs), &secrets(&[CANARY])), Err((Place::Output(2), Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_declared_secret_split_at_any_point_across_events_fails() {
+        let mut rng = Lcg(7);
+        let s = secrets(&[CANARY, TOKEN]);
+        for round in 0..500 {
+            let secret = if round % 2 == 0 { CANARY } else { TOKEN };
+            let text = format!("before {secret} after");
+            // Cut the text into random pieces, one event each.
+            let mut pieces = Vec::new();
+            let chars: Vec<char> = text.chars().collect();
+            let mut at = 0;
+            while at < chars.len() {
+                let n = 1 + rng.below(6);
+                let end = (at + n).min(chars.len());
+                pieces.push(chars[at..end].iter().collect::<String>());
+                at = end;
+            }
+            let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            let result = verify(&cast(&refs), &s);
+            assert!(result.is_err(), "round {round}: {pieces:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_secret_split_by_terminal_control_sequences_fails() {
+        let (a, b) = CANARY.split_at(10);
+        let c = cast(&[&format!("{a}\u{1b}[1m{b}\u{1b}[0m\r\n")]);
+        assert!(verify(&c, &secrets(&[CANARY])).is_err());
+    }
+
+    #[test]
+    fn test_a_secret_wrapped_across_two_output_lines_fails() {
+        let (a, b) = CANARY.split_at(10);
+        let c = cast(&[&format!("{a}\r\n"), &format!("{b}\r\n")]);
+        assert!(verify(&c, &secrets(&[CANARY])).is_err());
+    }
+
+    #[test]
+    fn test_a_short_secret_split_by_an_escape_or_a_line_break_fails_as_the_terminal_shows_it() {
+        // Too short for a fragment to catch: only the terminal's view does.
+        let s = secrets(&["Zq9xK2wP"]);
+        for split in ["Zq9x\u{1b}[1mK2wP", "Zq9x\u{1b}]0;title\u{7}K2wP", "Zq9x\r\nK2wP"] {
+            assert_eq!(verify(&cast(&[split]), &s), Err((Place::Output(1), Leak::Declared(0))), "{split:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_printed_prefix_of_a_declared_secret_fails() {
+        let c = cast(&[&format!("token: {}…\r\n", &CANARY[..14])]);
+        assert_eq!(verify(&c, &secrets(&[CANARY])), Err((Place::Output(1), Leak::Fragment(0))));
+    }
+
+    #[test]
+    fn test_the_public_prefix_of_a_declared_token_alone_is_no_fragment() {
+        let c = cast(&["using sk-ant-oat01-… from the environment\r\n"]);
+        assert_eq!(verify(&c, &secrets(&[TOKEN])), Ok(()));
+    }
+
+    #[test]
+    fn test_a_declared_secret_in_a_marker_label_fails() {
+        let mut c = cast(&["$ "]);
+        c.events[0].data = format!("Given the token {CANARY}");
+        assert_eq!(verify(&c, &secrets(&[CANARY])), Err((Place::Marker(0), Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_declared_secret_in_the_title_or_header_fails() {
+        let s = secrets(&[CANARY]);
+        let mut c = cast(&["$ "]);
+        c.title = format!("t {CANARY}");
+        assert_eq!(verify(&c, &s), Err((Place::Title, Leak::Declared(0))));
+        let mut c = cast(&["$ "]);
+        c.scenario.feature = format!("{CANARY}.feature");
+        assert_eq!(verify(&c, &s), Err((Place::Feature, Leak::Declared(0))));
+        let mut c = cast(&["$ "]);
+        c.scenario.tags.push(CANARY.into());
+        assert_eq!(verify(&c, &s), Err((Place::Tag(1), Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_declared_secret_spelled_differently_in_the_scenario_name_fails_at_the_path() {
+        let mut c = cast(&["$ "]);
+        c.scenario.name = "CANARY SECRET 0123456789".into();
+        c.title = "t".into();
+        assert_eq!(verify(&c, &secrets(&[CANARY])), Err((Place::Path, Leak::Declared(0))));
+    }
+
+    #[test]
+    fn test_a_json_escaped_secret_in_output_fails() {
+        let secret = r#"canary"quote\back-0123"#;
+        let escaped = serde_json::to_string(secret).unwrap();
+        let c = cast(&[&format!("{escaped}\r\n")]);
+        assert!(verify(&c, &secrets(&[secret])).is_err());
+    }
+
+    #[test]
+    fn test_an_undeclared_anthropic_token_fails() {
+        let c = cast(&["$ ", &format!("export KEY={TOKEN}\r\n")]);
+        assert_eq!(verify(&c, &Secrets::default()), Err((Place::Output(2), Leak::Token("anthropic"))));
+    }
+
+    #[test]
+    fn test_an_undeclared_token_typed_one_keystroke_per_event_fails() {
+        let outputs: Vec<String> = TOKEN.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        assert!(verify(&cast(&refs), &Secrets::default()).is_err());
+    }
+
+    #[test]
+    fn test_an_undeclared_token_in_the_title_fails() {
+        let mut c = cast(&["$ "]);
+        c.title = TOKEN.into();
+        assert_eq!(verify(&c, &Secrets::default()), Err((Place::Title, Leak::Token("anthropic"))));
+    }
+
+    #[test]
+    fn test_the_bare_token_prefix_or_a_mask_is_not_a_token() {
+        let c = cast(&["set sk-ant- keys; yours is sk-ant-oat01-…\r\n"]);
+        assert_eq!(verify(&c, &Secrets::default()), Ok(()));
+    }
+
+    #[test]
+    fn test_a_github_token_fails() {
+        let c = cast(&["ghp_FAKEfakeFAKEfake0123456789notreal\r\n"]);
+        assert_eq!(verify(&c, &Secrets::default()), Err((Place::Output(1), Leak::Token("github-ghp"))));
+    }
+
+    #[test]
+    fn test_the_redacted_marker_verifies() {
+        let c = cast(&[&format!("token {REDACTED}\r\n")]);
+        assert_eq!(verify(&c, &secrets(&[CANARY, TOKEN])), Ok(()));
+    }
+
+    #[test]
+    fn test_place_and_leak_display_never_carry_content() {
+        let text = format!("{} {}", Place::Output(3), Leak::Declared(0));
+        assert_eq!(text, "the output from event 3 declared secret #0");
+    }
+}

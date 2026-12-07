@@ -20,7 +20,7 @@ impl Scenario {
 }
 
 /// Lower-case alphanumerics, other runs as one `-`, none at the ends.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let words: Vec<String> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())

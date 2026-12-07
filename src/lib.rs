@@ -9,5 +9,6 @@
 
 pub mod capture;
 pub mod cast;
+pub mod secret;
 pub mod sink;
 pub mod timing;
