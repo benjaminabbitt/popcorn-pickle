@@ -12,6 +12,9 @@ serde_json = "1"
 # The dogfood harness (tests/recording.rs) runs gherkin with the runner
 # ctxloom uses (owner approved, 2026-12-06).
 cucumber = "0.21"
+# Only for the harness's --expect-error option: cucumber's `cli::Args` derive
+# names `clap` paths, so the crate cucumber already uses must be in scope.
+clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 
 [[test]]

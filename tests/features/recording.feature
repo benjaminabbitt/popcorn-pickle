@@ -26,11 +26,16 @@ Feature: popcorn-pickle records its own scenarios
 
   Scenario: A declared secret never reaches the cast
     A recorded run may have a credential in its environment, and a command
-    may print it. Declared as a secret, it is replaced by «redacted» wherever
-    it is printed whole. Where only part of it is printed, nothing can be
-    replaced safely, so the recording fails and no cast is written.
+    may print it. Declared as a secret, it is replaced by «redacted» in the
+    cast. Below, `echo` prints the real token: the check after it sees the
+    token, but this recording shows «redacted» in its place. A fixture run
+    then shows the same in a cast file. Where only part of a token is
+    printed, nothing can be replaced safely, so the recording fails and no
+    cast is written.
 
     Given DOGFOOD_TOKEN holds a made-up token, declared as a secret
+    When I run `echo "the token is $DOGFOOD_TOKEN"`
+    Then the output holds the real token
     When I run `dogfood --input fixtures/token-printed.feature`
     Then the output contains "1 scenario (1 passed)"
     When I run `grep -c "$DOGFOOD_TOKEN" casts/fixtures/token-printed/the-token-is-printed-whole.cast`
@@ -41,3 +46,26 @@ Feature: popcorn-pickle records its own scenarios
     Then the output contains "no cast: a fragment of declared secret #0 found in the output"
     When I run `find casts -name '*.cast'`
     Then the output is "casts/fixtures/token-printed/the-token-is-printed-whole.cast"
+
+  Scenario: A failing scenario still records a cast, marked failed
+    A failed run is recorded too, so you can see what went wrong: the cast's
+    header says it failed and at which step, and the screen shows the failure
+    at that step. A failure is still an error, so the run exits non-zero,
+    unless it was expected: a scenario tagged @expect-error, or every
+    scenario of a run given --expect-error, fails on purpose (a demo), and
+    passing is then the error.
+
+    When I run `dogfood --input fixtures/failing.feature; echo "exit code $?"`
+    Then the output contains "exit code 1"
+    When I run `head -1 casts/fixtures/failing/the-shell-says-hello-not-goodbye.cast | jq -r .gherkin.failed_step`
+    Then the output is:
+      """
+      Then the output is "goodbye"
+      """
+    When I run `jq -r '.[2]?' casts/fixtures/failing/the-shell-says-hello-not-goodbye.cast | grep '✗'`
+    Then the output contains "✗ failed: Then the output is"
+    When I run `dogfood --input fixtures/failing.feature --expect-error; echo "exit code $?"`
+    Then the output contains "exit code 0"
+    When I run `dogfood --input fixtures/expect-error.feature; echo "exit code $?"`
+    Then the output contains "2 scenarios (1 passed, 1 failed)"
+    And the output contains "exit code 0"
