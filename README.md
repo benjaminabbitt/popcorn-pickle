@@ -24,9 +24,11 @@ was actually run, exactly as shown, and every output is what it really
 printed (stdout and stderr in the order printed). No stand-in binaries or
 links, no paraphrased or staged text. Nothing in this crate runs a command
 or writes output: the harness reports each command's input and the output
-the binary really printed. **Only timing is made up** (typing speed,
-pauses), because a test run is instant, and **declared secrets become
-`«redacted»`**. popcorn-pickle draws only the frame: the `$ ` prompt, the
+the binary really printed, or, for a [terminal session](#sessions), the
+bytes the pty really produced and what the harness really sent it. **Only
+timing is made up** (typing speed, pauses; in a session, only the typing
+speed of its echoed input and pauses cut short), because a test run is
+instant, and **declared secrets become `«redacted»`**. popcorn-pickle draws only the frame: the `$ ` prompt, the
 step markers (labelled with the step text as written), and, in a failed
 run, the `✗ failed: <step>` line above the harness's real failure message.
 
@@ -50,7 +52,10 @@ A harness (cucumber-rs, or any runner of gherkin) does these things:
 2. `recorder.expect_failure()` if the scenario is meant to fail (a demo).
 3. `recorder.secret(value)` for each secret the run could print (a token
    in its environment), at any time before `finish`.
-4. `recorder.exchange(step_key, input, output)` for each command a step ran.
+4. `recorder.exchange(step_key, input, output)` for each command a step ran,
+   or, for a terminal session, `recorder.session_output(step_key, at, bytes)`
+   for each read of its pty and `recorder.session_input(step_key, at, text)`
+   for what it sent (see [Sessions](#sessions)).
 5. If a step failed: `recorder.failed_at(step_key, message)`, with what the
    harness reports about it (an assertion's message).
 6. `recorder.finish(Outcome::Passed | Outcome::Failed)`:
@@ -67,6 +72,55 @@ A harness (cucumber-rs, or any runner of gherkin) does these things:
    scenario itself.
 
 The crate knows no harness and no application.
+
+## Sessions
+
+<img src="samples/features/recording/an-interactive-terminal-session-plays-back-as-it-really-ran.gif" width="860" alt="A recorded terminal session: sh on a pty runs a 4-second sleep that plays in 2, asks for a name, and greets Ben">
+
+An exchange suits a one-shot command: a test run is instant, so its typing
+and pacing are made up. An interactive program (a shell, an agent's
+full-screen interview) is different: the harness drives it on a pty, over
+several steps, for as long as it runs. In session mode the harness reports
+what really happened, with when:
+
+- `recorder.session_output(step, at, bytes)`: a read of the pty's output,
+  the bytes as read, at `at` (a `Duration` from any fixed origin, such as
+  the session's start: only the gaps count), against the step running when
+  it arrived.
+- `recorder.session_input(step, at, text)`: what the harness sent the pty
+  (keys, a message and its Enter).
+- `recorder.idle_limit(limit)`: the longest pause the replay keeps
+  (`DEFAULT_IDLE_LIMIT`, 2 s, unless set).
+- `recorder.terminal_size(cols, rows)`: the pty's size, which the cast then
+  has (a full-screen program draws for its size). Without it, a cast is 100
+  columns wide and as tall as its output, 12 to 40 rows.
+
+**The timing rule.** Every read plays at its real time, its gap from the
+event before it cut to the idle limit, so a 3-minute wait for an agent
+plays in 2 seconds while a typed answer keeps its pace. The one time made
+up is typing: a terminal never draws its input, only what the pty echoes,
+so the recorder never draws input either; when the output that follows an
+input starts with its echo, that echo is typed out a character at a time
+(`Timing::keystrokes`, then `Timing::before_enter` before what follows its
+Enter). Input nothing echoes (a full-screen program in raw mode) is never
+shown. Each step's marker falls on its first event, at least
+`Timing::step_base` after the marker before (a pause added if needed, so
+every step has a moment of its own); a step with no session I/O holds the
+screen for its dwell, as in an exchange, and so does the last step. A
+step's session I/O plays in time order, before its exchanges, if it has
+any (they then start on a fresh `$ ` prompt line).
+
+The reads are one stream: a character split across two reads is decoded
+whole (bytes that are not UTF-8 show as U+FFFD: an asciicast is text), and
+so is a secret ([Secrets](#secrets)). The cast shows exactly the bytes
+read, nothing added before them (no `$ ` prompt), except the failure line
+of a failed run. The same reads, at the same times, render the same cast.
+
+This crate's harness drives its session with util-linux `script`, as
+ctxloom's does: `script -qefc '<command>' /dev/null`, with the pty's output
+on `script`'s stdout, read by a thread that notes each read's time and the
+step running. Its steps wait for the program to fall quiet after typing,
+so the echo and the program's reply belong to the step that typed.
 
 ## Failures
 
@@ -118,7 +172,9 @@ not split across keystrokes, not escaped. Two layers, in `finish`:
 
 1. **Redaction, before any timing is made up.** Each declared secret is
    replaced by the fixed marker `«redacted»` in every command's input and
-   output, every step label, and the scenario's name (so the title and the
+   output, a session's output (its reads redacted as one stream, so a
+   secret split across reads is replaced whole, in the read where it
+   began; a read it leaves empty is dropped), every step label, and the scenario's name (so the title and the
    file name), feature, tags and description. It is looked for raw, JSON-escaped (once
    and twice), and base64 (standard and URL-safe, at each byte alignment).
    Typing, pacing, dwell and screen height are computed from the redacted
@@ -166,7 +222,9 @@ What the check does not see, accepted as known risks:
   draws text with backspaces, carriage returns or cursor movement (a
   spinner, a progress bar, a TUI) can assemble a secret on screen that the
   check does not see. Run agents in plain-text or print mode when
-  recording.
+  recording. A [session](#sessions) of a full-screen program is exactly
+  this case: a secret it prints whole, in any reads, is redacted, but one
+  it draws in pieces by moving the cursor is not seen.
 - **Encodings beyond those listed.** A declared secret is looked for raw,
   JSON-escaped (once and twice, as `serde_json` escapes: `\"` and `\\`
   only) and base64. Not: percent-encoding (`%2B`, `+` for space), hex,
@@ -185,7 +243,7 @@ What the check does not see, accepted as known risks:
 - One **marker** (`"m"` event) per step that ran (in a failed run, up to
   the failing step), labelled `<Keyword> <step text>`,
   at the moment that step begins: just before its command (if any) starts
-  being typed. asciinema-player shows markers on its progress bar, and
+  being typed, or, in a session, at its first event. asciinema-player shows markers on its progress bar, and
   `seek({marker: i})` jumps to one.
 - Every step has a **moment of its own**: marker times strictly increase,
   and the last marker is strictly before the cast's end (the player hides a
@@ -209,7 +267,8 @@ What the check does not see, accepted as known risks:
   run's header has no `outcome` or `failed_step`.
 - Output uses `\r\n`, as a terminal wants.
 
-Timing is deterministic: the same run renders the same cast.
+Timing is deterministic: the same run renders the same cast (for a
+session, the same reads at the same times).
 
 ## Why "popcorn-pickle"?
 

@@ -1,6 +1,8 @@
 //! Synthesised timing: a test run is instant, so how fast the input is
 //! "typed" and the output "printed" is made up, deterministically (the same
-//! run always renders the same cast).
+//! run always renders the same cast). A terminal session keeps its real
+//! timing instead; only its echoed input is typed out with
+//! [`Timing::keystrokes`] (see [`crate::capture::Recorder::session_input`]).
 
 /// How a recorded exchange is paced. Seconds throughout.
 #[derive(Clone, Debug, PartialEq)]
