@@ -38,7 +38,7 @@ The crate knows no harness and no application.
   screen holds for a **dwell** scaled by what there is to read: the words of
   the step's label and of its commands' input and output, at
   `Timing::dwell(words)` = `min(step_base + step_per_word * words,
-  step_max)` (defaults 0.6 s, 0.08 s, 4 s). The cast closes with an empty
+  step_max)` (defaults 0.6 s, 0.12 s, 10 s). The cast closes with an empty
   output event after the last step's dwell.
 - The header holds `title` (the scenario name) and a `gherkin` object
   (`feature`, `scenario`, `tags`), which is not part of asciicast v2 (players

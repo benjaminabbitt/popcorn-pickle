@@ -38,18 +38,17 @@ impl Default for Timing {
             before_enter: 0.35,
             before_output: 0.15,
             line: 0.03,
-            output_cap: 2.5,
+            output_cap: 4.0,
             after_output: 0.9,
-            // A viewer glances at a step rather than reading it aloud: a
-            // short label ("Then the command succeeds", 4 words) holds for
-            // about a second (0.6 + 4 * 0.08 = 0.92 s), a step with a few
-            // lines of output for two or three, and the cap (reached at 43
-            // words) keeps a long output from stalling the cast; the output
-            // itself was already paced as it printed. Whole milliseconds, so
-            // the dwell adds no rounding of its own.
+            // A viewer reads a step's label and skims its output: a short
+            // label ("Then the command succeeds", 4 words) holds for about a
+            // second (0.6 + 4 * 0.12 = 1.08 s), a step with a screenful of
+            // output for several, and the cap (reached at about 78 words)
+            // keeps a very long output from stalling the cast. Whole
+            // milliseconds, so the dwell adds no rounding of its own.
             step_base: 0.6,
-            step_per_word: 0.08,
-            step_max: 4.0,
+            step_per_word: 0.12,
+            step_max: 10.0,
         }
     }
 }
