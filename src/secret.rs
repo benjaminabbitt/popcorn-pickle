@@ -226,6 +226,45 @@ impl Secrets {
         text
     }
 
+    /// `chunks` redacted as the one text they make, then cut back where
+    /// they were: what [`Secrets::redact`] makes of their concatenation,
+    /// with each [`REDACTED`] in the chunk where its secret began. A secret
+    /// split across chunk boundaries (a pty read ending mid-token) is
+    /// replaced whole; the chunks it ran on into lose its rest, and may be
+    /// left empty. Same forms, same order, as [`Secrets::redact`].
+    pub(crate) fn redact_stream(&self, chunks: &[String]) -> Vec<String> {
+        let mut forms: Vec<&str> =
+            self.declared.iter().flat_map(|s| s.forms.iter().map(String::as_str)).collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        // The joined text and, for each byte, the chunk it belongs to. The
+        // owners never decrease, so the chunks can be cut back in order.
+        let mut text = chunks.concat();
+        let mut owner: Vec<usize> =
+            chunks.iter().enumerate().flat_map(|(i, c)| std::iter::repeat_n(i, c.len())).collect();
+        for form in forms {
+            if !text.contains(form) {
+                continue;
+            }
+            let (mut next, mut next_owner) = (String::new(), Vec::new());
+            let mut from = 0;
+            for (at, _) in text.match_indices(form) {
+                next.push_str(&text[from..at]);
+                next_owner.extend_from_slice(&owner[from..at]);
+                next.push_str(REDACTED);
+                next_owner.extend(std::iter::repeat_n(owner[at], REDACTED.len()));
+                from = at + form.len();
+            }
+            next.push_str(&text[from..]);
+            next_owner.extend_from_slice(&owner[from..]);
+            (text, owner) = (next, next_owner);
+        }
+        let mut out = vec![String::new(); chunks.len()];
+        for (at, c) in text.char_indices() {
+            out[owner[at]].push(c);
+        }
+        out
+    }
+
     /// The first leak in `text`, and the byte where it begins.
     fn find(&self, text: &str) -> Option<(usize, Leak)> {
         for (i, secret) in self.declared.iter().enumerate() {
@@ -698,5 +737,72 @@ mod tests {
     fn test_place_and_leak_display_never_carry_content() {
         let text = format!("{} {}", Place::Output(3), Leak::Declared(0));
         assert_eq!(text, "the output from event 3 declared secret #0");
+    }
+
+    // --- redacting a stream of chunks ---
+
+    fn owned(chunks: &[&str]) -> Vec<String> {
+        chunks.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn test_a_secret_split_across_two_chunks_is_redacted_in_the_chunk_where_it_starts() {
+        let (a, b) = CANARY.split_at(10);
+        let chunks = owned(&[&format!("token {a}"), &format!("{b} ok\r\n")]);
+        assert_eq!(secrets(&[CANARY]).redact_stream(&chunks), ["token «redacted»", " ok\r\n"]);
+    }
+
+    #[test]
+    fn test_a_secret_split_one_character_per_chunk_is_redacted_whole() {
+        let mut chunks = vec!["[".to_string()];
+        chunks.extend(CANARY.chars().map(String::from));
+        chunks.push("]".into());
+        let out = secrets(&[CANARY]).redact_stream(&chunks);
+        assert_eq!(out.concat(), "[«redacted»]");
+        assert_eq!(out.len(), chunks.len(), "chunks are kept, emptied, so each keeps its place");
+        assert_eq!(out[1], "«redacted»");
+        assert!(out[2..out.len() - 1].iter().all(String::is_empty), "{out:?}");
+    }
+
+    #[test]
+    fn test_a_chunk_ending_inside_one_secret_and_starting_another_is_redacted_on_both() {
+        let (a, b) = CANARY.split_at(5);
+        let (c, d) = TOKEN.split_at(20);
+        let chunks = owned(&[a, &format!("{b} {c}"), d]);
+        let out = secrets(&[CANARY, TOKEN]).redact_stream(&chunks);
+        assert_eq!(out, ["«redacted»", " «redacted»", ""]);
+    }
+
+    #[test]
+    fn test_a_json_escaped_secret_split_across_chunks_is_redacted() {
+        let secret = r#"canary"quote\back-0123"#;
+        let json = serde_json::json!({ "token": secret }).to_string();
+        let (a, b) = json.split_at(18);
+        let out = secrets(&[secret]).redact_stream(&owned(&[a, b]));
+        assert_eq!(out.concat(), r#"{"token":"«redacted»"}"#);
+    }
+
+    #[test]
+    fn test_redacting_a_stream_is_redacting_its_whole_text_whatever_the_cuts() {
+        let s = secrets(&[CANARY, TOKEN]);
+        let mut rng = Lcg(7);
+        let pieces = [CANARY, TOKEN, "ab", " ", "\r\n", "é", "\u{1b}[1m", &CANARY[..13], "canary-"];
+        for _ in 0..500 {
+            let text: String = (0..rng.below(8) + 1).map(|_| pieces[rng.below(pieces.len())]).collect();
+            // Cut at random character boundaries.
+            let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            let mut cuts: Vec<usize> = (0..rng.below(6)).map(|_| bounds[rng.below(bounds.len())]).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut chunks = Vec::new();
+            let mut from = 0;
+            for cut in cuts.into_iter().chain([text.len()]) {
+                chunks.push(text[from..cut].to_string());
+                from = cut;
+            }
+            let out = s.redact_stream(&chunks);
+            assert_eq!(out.len(), chunks.len());
+            assert_eq!(out.concat(), s.redact(&text), "{chunks:?}");
+        }
     }
 }
