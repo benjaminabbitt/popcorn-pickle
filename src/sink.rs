@@ -36,7 +36,17 @@ pub(crate) fn slug(name: &str) -> String {
 impl Cast {
     /// Write the cast at its scenario's path under `dir`, making the
     /// directories; the path written.
+    ///
+    /// A cast holding a token-shaped string
+    /// ([`crate::secret::TOKEN_PATTERNS`]) is refused with
+    /// [`std::io::ErrorKind::InvalidData`] and nothing is written, even one
+    /// built or changed without [`crate::capture::Recorder::finish`]. The
+    /// secrets a recorder declared are not known here: they are checked in
+    /// `finish`, and a cast changed after it is unchecked for them.
     pub fn write_under(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        crate::secret::verify(self, &crate::secret::Secrets::default()).map_err(|(place, leak)| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("no cast written: {leak} found in {place}"))
+        })?;
         let path = dir.join(self.scenario.cast_path());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -96,5 +106,25 @@ mod tests {
         assert_eq!(path, dir.join("cli/init/a-first-init.cast"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), cast.render());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_write_under_refuses_a_cast_holding_a_token_and_writes_nothing() {
+        let dir = scratch("token");
+        let token = "sk-ant-oat01-FAKEfakeFAKEfake0123456789-not-real";
+        let cast = Cast {
+            width: 80,
+            height: 24,
+            title: "t".into(),
+            scenario: scenario("cli/init.feature", "A first init"),
+            events: vec![Event { time: 0.0, kind: Kind::Output, data: format!("KEY={token}") }],
+        };
+        let err = cast.write_under(&dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("sk-ant-"), "{text}");
+            assert!(!text.contains("FAKE"), "{text}");
+        }
+        assert!(!dir.exists());
     }
 }
