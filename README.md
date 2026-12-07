@@ -184,7 +184,17 @@ not split across keystrokes, not escaped. Two layers, in `finish`:
    shows it (escape sequences, control characters and line breaks
    dropped, so a secret coloured or wrapped mid-way is still one run);
    every marker label; the title and header fields (description included); its path; and the
-   rendered asciicast text. If a declared secret in any form above, any
+   rendered asciicast text. And **every screen the output draws**: the
+   output is played through a terminal emulator (the `vt100` crate) at the
+   cast's size, a character at a time, and each screen state is read as
+   lines of text (a row joined to the next where its text reaches the
+   right edge, as a wrapped line reads). This catches a secret no run of
+   bytes holds: drawn out of order by moving the cursor, over a typo it
+   erased, across two frames, or past a colour code a terminal parses
+   differently from a byte scan. Every state counts, not only the one a
+   frame ends on: a player renders every event, and anyone can step
+   through a cast's bytes, so a secret drawn and erased within one event
+   fails too. If a declared secret in any form above, any
    12 characters of one (`FRAGMENT_CHARS`, taken after a token's public
    prefix), or a token-shaped string is found, `finish` returns
    `Error::SecretInCast { place, leak }` and no cast. The error names the
@@ -217,14 +227,19 @@ shapes again before writing, and writes nothing if one is there
 
 What the check does not see, accepted as known risks:
 
-- **Text drawn with cursor control.** There is no terminal emulator: escape
-  sequences and control characters are dropped, not acted on. Output that
-  draws text with backspaces, carriage returns or cursor movement (a
-  spinner, a progress bar, a TUI) can assemble a secret on screen that the
-  check does not see. Run agents in plain-text or print mode when
-  recording. A [session](#sessions) of a full-screen program is exactly
-  this case: a secret it prints whole, in any reads, is redacted, but one
-  it draws in pieces by moving the cursor is not seen.
+- **Text drawn with cursor control fails; it is not redacted.** Redaction
+  works on bytes: a secret a program draws in pieces (a TUI moving the
+  cursor) is not in any read whole, so it cannot be replaced, and the
+  screen check then fails the recording. Run agents so that they do not
+  draw a secret at all.
+- **The screen is `vt100`'s.** The check reads the screens the `vt100`
+  crate draws. A player whose terminal acts differently could show text
+  that `vt100` does not: insert mode (`CSI 4 h`), which `vt100` ignores, is
+  one. A line is a row and the rows its text runs on into at the right
+  edge; a secret split across rows any other way (a narrow box) is caught
+  only by a 12-character fragment in one row, or not at all.
+- **Cost.** Reading screens takes time in proportion to the output: 3 to
+  4 seconds a megabyte in a debug build.
 - **Encodings beyond those listed.** A declared secret is looked for raw,
   JSON-escaped (once and twice, as `serde_json` escapes: `\"` and `\\`
   only) and base64. Not: percent-encoding (`%2B`, `+` for space), hex,
