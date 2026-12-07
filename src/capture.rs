@@ -1,13 +1,21 @@
 //! The harness-agnostic capture: what a recorded scenario needs, whichever
 //! runner fed it. A harness names the scenario and its steps, reports each
-//! command's input and output against the step that ran it, and finishes
-//! with the scenario's outcome. A failed run is recorded too, marked
-//! failed, and is an error unless the recorder was told to expect it.
+//! command's input and output against the step that ran it (an exchange),
+//! or a terminal session's real output and input as they happened, and
+//! finishes with the scenario's outcome. A failed run is recorded too,
+//! marked failed, and is an error unless the recorder was told to expect
+//! it.
 
 use crate::cast::{Cast, Event, Kind, Scenario};
 use crate::secret::{Leak, Place, Refused, Secrets, MIN_SECRET_CHARS};
 use crate::timing::Timing;
 use std::fmt;
+use std::time::Duration;
+
+/// The longest pause a session's replay keeps, unless
+/// [`Recorder::idle_limit`] says otherwise: a longer real wait (an agent
+/// thinking) plays as this long, as asciinema's `idle_time_limit` does.
+pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a recording could not be made.
 #[derive(Debug, PartialEq, Eq)]
@@ -86,11 +94,24 @@ pub struct Step {
     pub text: String,
 }
 
+/// What a terminal session did at a moment: what the pty gave its reader,
+/// or what the harness sent it.
+enum Io {
+    Output(Vec<u8>),
+    Input(String),
+}
+
 pub struct Recorder {
     scenario: Scenario,
     steps: Vec<Step>,
     timing: Timing,
     exchanges: Vec<(usize, String, String)>,
+    /// A terminal session's I/O: the step it came in, and when (from any
+    /// fixed origin: only the gaps count).
+    session: Vec<(usize, Duration, Io)>,
+    idle_limit: Duration,
+    /// The session's pty size, columns and rows, if the harness gave it.
+    size: Option<(u16, u16)>,
     secrets: Secrets,
     expect_failure: bool,
     /// The step that failed, and what the harness said about it.
@@ -104,6 +125,9 @@ impl Recorder {
             steps,
             timing: Timing::default(),
             exchanges: Vec::new(),
+            session: Vec::new(),
+            idle_limit: DEFAULT_IDLE_LIMIT,
+            size: None,
             secrets: Secrets::default(),
             expect_failure: false,
             failure: None,
@@ -152,6 +176,53 @@ impl Recorder {
         Ok(())
     }
 
+    /// What a terminal session's pty gave its reader during `step`: `bytes`
+    /// as read, which arrived at `at` (from any fixed origin, such as the
+    /// session's start; only the gaps count). Shown exactly as read, at its
+    /// real time, with pauses longer than [`Recorder::idle_limit`] cut to
+    /// that. The chunks of a session are one stream: a character, or a
+    /// secret, split across two reads is decoded, and redacted, whole.
+    /// Bytes that are not UTF-8 show as U+FFFD (an asciicast is text).
+    pub fn session_output(&mut self, step: usize, at: Duration, bytes: &[u8]) -> Result<(), Error> {
+        self.known(step)?;
+        self.session.push((step, at, Io::Output(bytes.to_vec())));
+        Ok(())
+    }
+
+    /// What the harness sent the session's pty during `step` (keys, a
+    /// message and its Enter), at `at` on the same clock as
+    /// [`Recorder::session_output`]. A terminal never draws its input, so
+    /// neither does the cast: if the output that follows starts with the
+    /// pty's echo of it, that echo is typed out at the synthesised typing
+    /// speed, which is the only time a session's replay makes up. Input
+    /// nothing echoes is never shown.
+    pub fn session_input(&mut self, step: usize, at: Duration, text: &str) -> Result<(), Error> {
+        self.known(step)?;
+        self.session.push((step, at, Io::Input(text.to_string())));
+        Ok(())
+    }
+
+    /// The longest pause a session's replay keeps ([`DEFAULT_IDLE_LIMIT`]
+    /// unless set): a longer real wait plays as this long.
+    pub fn idle_limit(&mut self, limit: Duration) {
+        self.idle_limit = limit;
+    }
+
+    /// The session's pty size, which the cast then has: a full-screen
+    /// program draws for the size it was given. Without it a cast is 100
+    /// columns wide and as tall as its output, within 12 to 40 rows.
+    pub fn terminal_size(&mut self, cols: u16, rows: u16) {
+        self.size = Some((cols, rows));
+    }
+
+    fn known(&self, step: usize) -> Result<(), Error> {
+        if self.steps.iter().any(|s| s.key == step) {
+            Ok(())
+        } else {
+            Err(Error::UnknownStep(step))
+        }
+    }
+
     /// The cast of the run, passed or failed.
     ///
     /// A failed run's cast is marked failed (its header names the outcome
@@ -168,7 +239,8 @@ impl Recorder {
     /// outcome or expectation. A harness must fail the scenario on any
     /// `Err` (writing the cast first, if it carries one).
     pub fn finish(self, outcome: Outcome) -> Result<Cast, Error> {
-        if outcome == Outcome::Passed && self.exchanges.is_empty() {
+        let session_shows = self.session.iter().any(|(_, _, io)| matches!(io, Io::Output(b) if !b.is_empty()));
+        if outcome == Outcome::Passed && self.exchanges.is_empty() && !session_shows {
             return Err(Error::NothingRecorded);
         }
         // A pass has no failing step, whatever the harness reported.
@@ -191,27 +263,73 @@ impl Recorder {
             .iter()
             .map(|(key, input, output)| (*key, redact(input), redact(output)))
             .collect();
+        // The steps that ran: up to the failing one, when the harness named it.
+        let ran = match failure {
+            Some((key, _)) => self.steps.iter().position(|s| s.key == *key).map_or(self.steps.len(), |i| i + 1),
+            None => self.steps.len(),
+        };
+        let ran = &self.steps[..ran];
+        let mut session = self.session_played(ran);
         let mut clock = Clock { at: 0.0, events: Vec::new() };
-        clock.show(Kind::Output, "$ ");
+        let mut screen = Screen { at_prompt: !session_shows, at_line_start: true };
+        if screen.at_prompt {
+            clock.show(Kind::Output, "$ ");
+        }
+        let mut replay = Replay { last: None, echo: None, enter: false };
+        let mut previous_marker: Option<f64> = None;
         let mut failed_step = None;
-        for step in &self.steps {
+        for (index, step) in ran.iter().enumerate() {
             let label = redact(&format!("{} {}", step.keyword, step.text));
+            let played: Vec<Played> = session.iter().take_while(|p| p.step == step.key).cloned().collect();
+            session.drain(..played.len());
+            // A step's marker lands on its first session event, after the
+            // pause before it, and at least a step's base dwell after the
+            // last marker, so every step has a moment of its own.
+            if let Some(first) = played.first() {
+                clock.wait(replay.gap(first.at, self.idle_limit));
+            }
+            if let Some(previous) = previous_marker {
+                clock.at = clock.at.max(previous + self.timing.step_base);
+            }
             clock.show(Kind::Marker, &label);
+            previous_marker = Some(clock.at);
             let mut words = label.split_whitespace().count();
+            for (i, p) in played.iter().enumerate() {
+                if i > 0 {
+                    clock.wait(replay.gap(p.at, self.idle_limit));
+                }
+                replay.last = Some(p.at);
+                match &p.io {
+                    Shown::Input(text) => replay.input(text),
+                    Shown::Output(text) => {
+                        words += text.split_whitespace().count();
+                        replay.output(&self.timing, &mut clock, &mut screen, text);
+                    }
+                }
+            }
             for (_, input, output) in exchanges.iter().filter(|(k, ..)| *k == step.key) {
+                if !screen.at_prompt {
+                    clock.show(Kind::Output, if screen.at_line_start { "$ " } else { "\r\n$ " });
+                }
                 self.perform(&mut clock, input, output);
+                screen = Screen { at_prompt: true, at_line_start: false };
                 words += input.split_whitespace().count() + output.split_whitespace().count();
             }
             let failed_here = failure.filter(|(key, _)| *key == step.key);
             if let Some((_, message)) = failed_here {
                 let message = redact(message);
                 words += message.split_whitespace().count();
+                screen.leave_line(&mut clock);
                 show_failure(&mut clock, Some(&label), &message);
                 failed_step = Some(label);
             }
             // Hold the step on screen, so the next marker comes later and
-            // every step has a moment of its own.
-            clock.wait(self.timing.dwell(words));
+            // every step has a moment of its own. A session's step needs no
+            // hold but the last: its real time is its moment.
+            let last = failed_here.is_some() || index + 1 == ran.len();
+            if played.is_empty() || last {
+                clock.wait(self.timing.dwell(words));
+            }
             if failed_here.is_some() {
                 // The later steps did not run: they get no marker.
                 break;
@@ -219,6 +337,7 @@ impl Recorder {
         }
         if outcome == Outcome::Failed && failed_step.is_none() {
             // Failed, but not at a step the harness named.
+            screen.leave_line(&mut clock);
             show_failure(&mut clock, None, "");
             clock.wait(self.timing.dwell(1));
         }
@@ -232,9 +351,10 @@ impl Recorder {
             .filter(|e| e.kind == Kind::Output)
             .map(|e| e.data.matches('\n').count())
             .sum::<usize>();
+        let (width, height) = self.size.unwrap_or((100, (rows + 2).clamp(12, 40) as u16));
         let cast = Cast {
-            width: 100,
-            height: (rows + 2).clamp(12, 40) as u16,
+            width,
+            height,
             title: scenario.name.clone(),
             scenario,
             events: clock.events,
@@ -250,6 +370,39 @@ impl Recorder {
             (Outcome::Failed, false) => Err(Error::ScenarioFailed(Box::new(cast))),
             (Outcome::Passed, true) => Err(Error::PassedButExpectedToFail(Box::new(cast))),
         }
+    }
+
+    /// The session's I/O of the steps that ran, in step order and, within
+    /// a step, in time order; its output decoded and redacted as one
+    /// stream, so a character or a secret split across reads is whole.
+    /// Input is redacted on its own: it is never shown, only matched
+    /// against its echo.
+    fn session_played(&self, ran: &[Step]) -> Vec<Played> {
+        let mut ordered: Vec<&(usize, Duration, Io)> = Vec::new();
+        for step in ran {
+            let start = ordered.len();
+            ordered.extend(self.session.iter().filter(|(key, ..)| *key == step.key));
+            ordered[start..].sort_by_key(|(_, at, _)| *at);
+        }
+        let reads: Vec<&[u8]> = ordered
+            .iter()
+            .filter_map(|(_, _, io)| match io {
+                Io::Output(bytes) => Some(bytes.as_slice()),
+                Io::Input(_) => None,
+            })
+            .collect();
+        let mut outputs = self.secrets.redact_stream(&decode(&reads)).into_iter();
+        ordered
+            .into_iter()
+            .map(|(step, at, io)| Played {
+                step: *step,
+                at: at.as_secs_f64(),
+                io: match io {
+                    Io::Output(_) => Shown::Output(outputs.next().expect("one text per read")),
+                    Io::Input(text) => Shown::Input(self.secrets.redact(text)),
+                },
+            })
+            .collect()
     }
 
     /// Type `input` after the prompt already shown, "print" `output`, and
@@ -283,6 +436,150 @@ fn show_failure(clock: &mut Clock, label: Option<&str>, message: &str) {
     for line in message.lines() {
         clock.wait(0.05);
         clock.show(Kind::Output, &format!("{line}\r\n"));
+    }
+}
+
+/// `reads` decoded as one UTF-8 stream, a text per read: a character
+/// split across reads belongs to the read that completes it. Invalid bytes,
+/// and a character the stream ends inside, become U+FFFD.
+fn decode(reads: &[&[u8]]) -> Vec<String> {
+    let mut texts = Vec::with_capacity(reads.len());
+    let mut carry: Vec<u8> = Vec::new();
+    for (i, read) in reads.iter().enumerate() {
+        carry.extend_from_slice(read);
+        let mut text = String::new();
+        let mut rest: &[u8] = &carry;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (valid, bad) = rest.split_at(e.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).expect("valid up to here"));
+                    match e.error_len() {
+                        Some(len) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &bad[len..];
+                        }
+                        // Cut off: wait for the next read.
+                        None => {
+                            rest = bad;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let rest = rest.to_vec();
+        carry = if i + 1 == reads.len() && !rest.is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+            Vec::new()
+        } else {
+            rest
+        };
+        texts.push(text);
+    }
+    texts
+}
+
+/// One moment of a session, ready to replay: redacted, at its real time in
+/// seconds.
+#[derive(Clone)]
+struct Played {
+    step: usize,
+    at: f64,
+    io: Shown,
+}
+
+#[derive(Clone)]
+enum Shown {
+    Output(String),
+    Input(String),
+}
+
+/// Where the cursor was left: on popcorn's own `$ ` prompt, and at the
+/// start of a line.
+struct Screen {
+    at_prompt: bool,
+    at_line_start: bool,
+}
+
+impl Screen {
+    /// Before the failure line: a line of its own, unless on the prompt
+    /// (which the failure line replaces) or at a line's start already.
+    fn leave_line(&mut self, clock: &mut Clock) {
+        if !self.at_prompt && !self.at_line_start {
+            clock.show(Kind::Output, "\r\n");
+            self.at_line_start = true;
+        }
+    }
+}
+
+/// A session being replayed: the real time of its last event, and the
+/// echo still to type of the last input sent.
+struct Replay {
+    last: Option<f64>,
+    /// The input's characters, and how many of them are typed already.
+    echo: Option<(Vec<char>, usize)>,
+    /// The input ended with Enter: pause before what follows its echo.
+    enter: bool,
+}
+
+impl Replay {
+    /// The pause before an event at `at`: the real one, cut to `limit`.
+    fn gap(&self, at: f64, limit: Duration) -> f64 {
+        self.last.map_or(0.0, |last| (at - last).max(0.0).min(limit.as_secs_f64()))
+    }
+
+    fn input(&mut self, text: &str) {
+        let keys = text.trim_end_matches(['\r', '\n']);
+        self.enter = keys.len() < text.len();
+        self.echo = Some((keys.chars().collect(), 0));
+    }
+
+    /// Show `text`, a session's output, at the clock's time; if it begins
+    /// with the echo of the last input, type that echo out first.
+    fn output(&mut self, timing: &Timing, clock: &mut Clock, screen: &mut Screen, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut rest = text;
+        if let Some((keys, typed)) = self.echo.as_mut() {
+            let delays = timing.keystrokes(&keys.iter().collect::<String>());
+            let mut chars = rest.chars();
+            while let (Some(&key), Some(c)) = (keys.get(*typed), chars.clone().next()) {
+                if key != c {
+                    break;
+                }
+                if *typed > 0 {
+                    clock.wait(delays[*typed]);
+                }
+                clock.show(Kind::Output, &c.to_string());
+                chars.next();
+                *typed += 1;
+            }
+            let matched = rest.len() - chars.as_str().len();
+            rest = chars.as_str();
+            let done = *typed == keys.len();
+            if done || !rest.is_empty() || matched == 0 {
+                // Typed in full, or the output went its own way.
+                let enter = done && self.enter;
+                self.echo = None;
+                self.enter = enter;
+            }
+        }
+        if !rest.is_empty() {
+            if self.enter && self.echo.is_none() {
+                clock.wait(timing.before_enter);
+                self.enter = false;
+            }
+            clock.show(Kind::Output, rest);
+        }
+        screen.at_prompt = false;
+        screen.at_line_start = text.ends_with('\n');
     }
 }
 
@@ -329,6 +626,7 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn scenario() -> Scenario {
         Scenario {
@@ -997,5 +1295,379 @@ mod tests {
         let t = Timing::default();
         let bound = 10.0 + 3.0 * t.step_max;
         assert!(cast.duration() < bound, "{}", cast.duration());
+    }
+
+    // --- exchanges render as they did before sessions ---
+
+    #[test]
+    fn test_exchange_casts_render_byte_for_byte_as_before_sessions() {
+        let described = Scenario { description: "Why.".into(), ..scenario() };
+        let mut r = Recorder::new(described.clone(), steps());
+        r.exchange(11, "ctxloom init --bare", "initialised\nnext: edit\n").unwrap();
+        r.exchange(12, "true", "").unwrap();
+        assert_eq!(r.finish(Outcome::Passed).unwrap().render(), include_str!("../tests/golden/exchange-passed.cast"));
+        let mut r = Recorder::new(described, steps());
+        r.exchange(11, "ctxloom init --bare", "initialised\n").unwrap();
+        r.failed_at(11, "assertion failed\n  left: 1").unwrap();
+        r.expect_failure();
+        assert_eq!(r.finish(Outcome::Failed).unwrap().render(), include_str!("../tests/golden/exchange-failed.cast"));
+    }
+
+    // --- sessions ---
+
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    /// The output events' times and data, markers left out.
+    fn outputs(cast: &Cast) -> Vec<(f64, String)> {
+        cast.events.iter().filter(|e| e.kind == Kind::Output).map(|e| (e.time, e.data.clone())).collect()
+    }
+
+    fn time_of(cast: &Cast, data: &str) -> f64 {
+        cast.events.iter().find(|e| e.kind == Kind::Output && e.data == data).expect(data).time
+    }
+
+    /// A session: the prompt at 0 s, an answer typed at 1 s, its echo and
+    /// the reply at 1.01 s, and the end of the session 100 s later.
+    fn session() -> Recorder {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(10, secs(0.0), b"Your name? ").unwrap();
+        r.session_input(11, secs(1.0), "Ben\n").unwrap();
+        r.session_output(11, secs(1.01), b"Ben\r\nHello, Ben\r\n").unwrap();
+        r.session_output(12, secs(101.0), b"bye\r\n").unwrap();
+        r
+    }
+
+    #[test]
+    fn test_a_session_shows_exactly_the_bytes_the_pty_produced_and_nothing_else() {
+        let cast = session().finish(Outcome::Passed).unwrap();
+        // No `$ ` prompt is drawn, and the input is not drawn: the pty's
+        // echo of it is the only copy on screen.
+        assert_eq!(shown(&cast), "Your name? Ben\r\nHello, Ben\r\nbye\r\n");
+    }
+
+    #[test]
+    fn test_a_session_keeps_the_real_gaps_between_chunks() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(11, secs(5.0), b"one\r\n").unwrap();
+        r.session_output(11, secs(5.25), b"two\r\n").unwrap();
+        r.session_output(11, secs(6.5), b"three\r\n").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        let one = time_of(&cast, "one\r\n");
+        assert!((time_of(&cast, "two\r\n") - one - 0.25).abs() < 1e-9);
+        assert!((time_of(&cast, "three\r\n") - one - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_a_long_pause_in_a_session_is_capped_at_the_idle_limit() {
+        let cast = session().finish(Outcome::Passed).unwrap();
+        let gap = time_of(&cast, "bye\r\n") - time_of(&cast, "\r\nHello, Ben\r\n");
+        assert!((gap - DEFAULT_IDLE_LIMIT.as_secs_f64()).abs() < 1e-9, "{gap}");
+        let mut r = session();
+        r.idle_limit(secs(0.5));
+        let cast = r.finish(Outcome::Passed).unwrap();
+        let gap = time_of(&cast, "bye\r\n") - time_of(&cast, "\r\nHello, Ben\r\n");
+        assert!((gap - 0.5).abs() < 1e-9, "{gap}");
+    }
+
+    #[test]
+    fn test_the_echo_of_input_is_typed_out_at_the_synthesised_typing_speed() {
+        let cast = session().finish(Outcome::Passed).unwrap();
+        let o = outputs(&cast);
+        let typed: Vec<&str> = o.iter().map(|(_, d)| d.as_str()).skip(1).take(4).collect();
+        assert_eq!(typed, ["B", "e", "n", "\r\nHello, Ben\r\n"]);
+        let t = Timing::default();
+        let delays = t.keystrokes("Ben");
+        assert!((o[2].0 - o[1].0 - delays[1]).abs() < 2e-3, "{o:?}");
+        assert!((o[3].0 - o[2].0 - delays[2]).abs() < 2e-3, "{o:?}");
+        assert!((o[4].0 - o[3].0 - t.before_enter).abs() < 2e-3, "{o:?}");
+    }
+
+    #[test]
+    fn test_an_echo_split_across_chunks_is_still_typed() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_input(11, secs(1.0), "Ben\n").unwrap();
+        r.session_output(11, secs(1.01), b"Be").unwrap();
+        r.session_output(11, secs(1.02), b"n\r\nhi\r\n").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        let data: Vec<String> = outputs(&cast).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(data, ["B", "e", "n", "\r\nhi\r\n", ""]);
+    }
+
+    #[test]
+    fn test_input_that_is_not_echoed_is_never_shown() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_input(11, secs(1.0), "secret answer\n").unwrap();
+        r.session_output(11, secs(1.2), b"\x1b[2J(redrawn)\r\n").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        assert_eq!(shown(&cast), "\x1b[2J(redrawn)\r\n");
+    }
+
+    #[test]
+    fn test_a_step_marker_lands_on_the_steps_first_event() {
+        let cast = session().finish(Outcome::Passed).unwrap();
+        let m = markers(&cast);
+        assert_eq!(m[0].0, 0.0);
+        assert_eq!(m[0].0, time_of(&cast, "Your name? "));
+        // Step 11 begins with the input it sent; its echo follows.
+        assert!(m[1].0 < time_of(&cast, "B"), "{m:?}");
+        assert_eq!(m[2].0, time_of(&cast, "bye\r\n"));
+        assert!(m[2].0 < cast.duration());
+    }
+
+    #[test]
+    fn test_session_steps_whose_events_coincide_still_get_moments_of_their_own() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(10, secs(1.0), b"a").unwrap();
+        r.session_output(11, secs(1.0), b"b").unwrap();
+        r.session_output(12, secs(1.0001), b"c").unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        let m = markers(&cast);
+        assert!(m.windows(2).all(|w| w[1].0 - w[0].0 >= Timing::default().step_base - 1e-9), "{m:?}");
+        assert!(m.last().unwrap().0 < cast.duration());
+        assert!(cast.events.windows(2).all(|w| w[0].time <= w[1].time));
+    }
+
+    #[test]
+    fn test_events_reported_out_of_order_play_in_time_order_within_their_step() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(11, secs(2.0), b"second").unwrap();
+        r.session_output(11, secs(1.0), b"first ").unwrap();
+        assert_eq!(shown(&r.finish(Outcome::Passed).unwrap()), "first second");
+    }
+
+    #[test]
+    fn test_a_character_split_across_reads_is_decoded_whole() {
+        let mut r = Recorder::new(scenario(), steps());
+        let e = "é".as_bytes();
+        r.session_output(11, secs(0.0), &[b'c', b'a', b'f', e[0]]).unwrap();
+        r.session_output(11, secs(0.1), &[e[1], b'!']).unwrap();
+        assert_eq!(shown(&r.finish(Outcome::Passed).unwrap()), "café!");
+    }
+
+    #[test]
+    fn test_the_terminal_size_is_the_casts() {
+        let mut r = session();
+        r.terminal_size(132, 43);
+        let cast = r.finish(Outcome::Passed).unwrap();
+        assert_eq!((cast.width(), cast.height()), (132, 43));
+    }
+
+    #[test]
+    fn test_session_io_for_an_unknown_step_is_refused() {
+        let mut r = Recorder::new(scenario(), steps());
+        assert_eq!(r.session_output(99, secs(0.0), b"x"), Err(Error::UnknownStep(99)));
+        assert_eq!(r.session_input(99, secs(0.0), "x"), Err(Error::UnknownStep(99)));
+    }
+
+    #[test]
+    fn test_a_session_with_input_but_no_output_has_nothing_to_show() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_input(11, secs(0.0), "x\n").unwrap();
+        assert_eq!(r.finish(Outcome::Passed), Err(Error::NothingRecorded));
+    }
+
+    #[test]
+    fn test_an_exchange_after_session_output_starts_on_a_fresh_prompt() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(11, secs(0.0), b"Your name? ").unwrap();
+        r.exchange(12, "cat answer", "Ben\n").unwrap();
+        assert_eq!(shown(&r.finish(Outcome::Passed).unwrap()), "Your name? \r\n$ cat answer\r\nBen\r\n$ ");
+    }
+
+    // --- sessions: secrets ---
+
+    /// `text` cut into chunks at the given byte offsets, a second apart.
+    fn chunked(text: &str, cuts: &[usize]) -> Recorder {
+        let mut r = Recorder::new(scenario(), steps());
+        let mut from = 0;
+        for (i, cut) in cuts.iter().copied().chain([text.len()]).enumerate() {
+            r.session_output(11, secs(i as f64), &text.as_bytes()[from..cut]).unwrap();
+            from = cut;
+        }
+        r
+    }
+
+    #[test]
+    fn test_a_secret_split_across_session_chunks_is_redacted_whole() {
+        let text = format!("token: {CANARY} ok\r\n");
+        // Cut inside the secret: after "token: canary-se", and again later.
+        let mut r = chunked(&text, &[16, 25]);
+        r.secret(CANARY).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(shown(&cast), "token: «redacted» ok\r\n");
+        // «redacted» appears when the secret began to arrive; the chunk
+        // left empty is dropped, and the rest keeps its own time, 2 s on.
+        let o = outputs(&cast);
+        assert_eq!(o[0].1, "token: «redacted»");
+        assert_eq!(o[1].1, " ok\r\n");
+        assert!((o[1].0 - o[0].0 - 2.0).abs() < 1e-9, "{o:?}");
+    }
+
+    #[test]
+    fn test_a_secret_cut_at_every_byte_of_a_session_is_redacted_whole() {
+        let text = format!("[{TOKEN}]");
+        let cuts: Vec<usize> = (1..text.len()).collect();
+        let mut r = chunked(&text, &cuts);
+        r.secret(TOKEN).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        assert_absent(&cast, TOKEN);
+        assert_eq!(shown(&cast), "[«redacted»]");
+    }
+
+    #[test]
+    fn test_a_secret_split_across_session_chunks_by_an_escape_sequence_yields_no_cast() {
+        let (a, b) = CANARY.split_at(10);
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.session_output(11, secs(0.0), format!("{a}\x1b[1m").as_bytes()).unwrap();
+        r.session_output(11, secs(0.1), format!("{b}\r\n").as_bytes()).unwrap();
+        assert!(matches!(r.finish(Outcome::Passed), Err(Error::SecretInCast { place: Place::Output(_), .. })));
+    }
+
+    #[test]
+    fn test_a_prefix_of_a_secret_across_session_chunks_yields_no_cast() {
+        let (a, b) = CANARY[..16].split_at(6);
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.session_output(11, secs(0.0), a.as_bytes()).unwrap();
+        r.session_output(11, secs(0.1), format!("{b}...\r\n").as_bytes()).unwrap();
+        assert!(matches!(r.finish(Outcome::Passed), Err(Error::SecretInCast { leak: Leak::Fragment(0), .. })));
+    }
+
+    #[test]
+    fn test_an_undeclared_token_across_session_chunks_yields_no_cast() {
+        let (a, b) = TOKEN.split_at(9);
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(10, secs(0.0), a.as_bytes()).unwrap();
+        r.session_output(11, secs(0.1), b.as_bytes()).unwrap();
+        assert!(matches!(
+            r.finish(Outcome::Passed),
+            Err(Error::SecretInCast { leak: Leak::Token("anthropic"), .. })
+        ));
+    }
+
+    #[test]
+    fn test_a_secret_split_across_the_chunks_of_two_steps_is_redacted_whole() {
+        let (a, b) = CANARY.split_at(12);
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.session_output(10, secs(0.0), format!("> {a}").as_bytes()).unwrap();
+        r.session_output(11, secs(0.5), format!("{b} <\r\n").as_bytes()).unwrap();
+        let cast = r.finish(Outcome::Passed).unwrap();
+        assert_absent(&cast, CANARY);
+        assert_eq!(shown(&cast), "> «redacted» <\r\n");
+    }
+
+    #[test]
+    fn test_a_typed_secret_is_redacted_in_its_echo_and_typed_out_whatever_its_length() {
+        let run = |secret: &str| {
+            let mut r = Recorder::new(scenario(), steps());
+            r.secret(secret).unwrap();
+            r.session_output(10, secs(0.0), b"Token? ").unwrap();
+            r.session_input(11, secs(1.0), &format!("{secret}\n")).unwrap();
+            r.session_output(11, secs(1.01), format!("{secret}\r\nok\r\n").as_bytes()).unwrap();
+            r.finish(Outcome::Passed).unwrap()
+        };
+        let cast = run(TOKEN);
+        assert_absent(&cast, TOKEN);
+        assert_eq!(shown(&cast), "Token? «redacted»\r\nok\r\n");
+        // Typed one character of «redacted» at a time.
+        assert!(outputs(&cast).iter().any(|(_, d)| d == "«"), "{:?}", outputs(&cast));
+        assert_eq!(cast.render(), run("abcdefgh").render());
+    }
+
+    #[test]
+    fn test_a_secret_anywhere_in_randomly_chunked_sessions_never_reaches_a_cast() {
+        // Property: however the pty's reads cut the stream, a declared
+        // secret is redacted whole or there is no cast; and what is shown
+        // is what redacting the whole stream gives.
+        let mut seed: u64 = 7;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        let alphabet: Vec<char> = "ab \n-_\"\\\u{1b}[mé".chars().collect();
+        let (mut casts, mut refused) = (0, 0);
+        for round in 0..400 {
+            let secret = if round % 2 == 0 { CANARY } else { TOKEN };
+            let mut noise = |n: usize| -> String { (0..n).map(|_| alphabet[below(alphabet.len())]).collect() };
+            let (n1, n2, n3) = (round % 5, round % 3, round % 7);
+            let cut = round % (secret.len() + 1);
+            // Whole, or interrupted by noise (an escape, a line break).
+            let body = if round % 4 == 0 {
+                format!("{}{}{}", &secret[..cut], noise(n1 + 1), &secret[cut..])
+            } else {
+                secret.to_string()
+            };
+            let text = format!("{}{}{}", noise(n2), body, noise(n3));
+            let mut cuts: Vec<usize> = (0..round % 6).map(|i| (round * 7 + i * 13) % (text.len() + 1)).collect();
+            cuts.retain(|c| text.is_char_boundary(*c));
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut r = chunked(&text, &cuts);
+            r.secret(secret).unwrap();
+            match r.finish(Outcome::Passed) {
+                Ok(cast) => {
+                    assert_absent(&cast, secret);
+                    casts += 1;
+                }
+                Err(Error::SecretInCast { .. }) => refused += 1,
+                Err(Error::NothingRecorded) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(casts > 100 && refused > 10, "{casts} casts, {refused} refused");
+    }
+
+    // --- sessions: failures ---
+
+    #[test]
+    fn test_a_failed_session_shows_its_failure_after_the_failing_steps_output() {
+        let mut r = session();
+        r.failed_at(11, "expected \"Hello, Bob\"").unwrap();
+        let err = r.finish(Outcome::Failed).unwrap_err();
+        assert!(matches!(err, Error::ScenarioFailed(_)), "{err:?}");
+        let cast = err.cast().unwrap();
+        let screen = shown(cast);
+        assert!(screen.starts_with("Your name? Ben\r\nHello, Ben\r\n"), "{screen}");
+        assert!(screen.contains("✗ failed: When I run \"ctxloom init\""), "{screen}");
+        assert!(screen.contains("expected \"Hello, Bob\"\r\n"), "{screen}");
+        // Step 12 did not run: no marker, and its output is not shown.
+        assert!(!screen.contains("bye"), "{screen}");
+        assert_eq!(markers(cast).len(), 2);
+        assert!(markers(cast).last().unwrap().0 < cast.duration());
+        assert_eq!(cast.failed_step(), Some("When I run \"ctxloom init\""));
+    }
+
+    #[test]
+    fn test_a_failure_mid_line_in_a_session_starts_on_a_line_of_its_own() {
+        let mut r = Recorder::new(scenario(), steps());
+        r.session_output(11, secs(0.0), b"Your name? ").unwrap();
+        r.failed_at(11, "timed out").unwrap();
+        r.expect_failure();
+        let cast = r.finish(Outcome::Failed).unwrap();
+        // The prompt the program printed stays; the failure goes below it.
+        assert!(shown(&cast).starts_with("Your name? \r\n\r\x1b[K\x1b[1;31m✗ failed"), "{}", shown(&cast));
+    }
+
+    #[test]
+    fn test_a_session_expected_to_fail_that_passes_is_an_error() {
+        let mut r = session();
+        r.expect_failure();
+        assert!(matches!(r.finish(Outcome::Passed), Err(Error::PassedButExpectedToFail(_))));
+    }
+
+    #[test]
+    fn test_a_failed_session_with_a_secret_split_across_chunks_yields_no_cast_even_when_expected() {
+        let (a, b) = TOKEN.split_at(20);
+        let mut r = Recorder::new(scenario(), steps());
+        r.expect_failure();
+        r.session_output(11, secs(0.0), a.as_bytes()).unwrap();
+        r.session_output(11, secs(0.1), format!("\x1b[0m{b}").as_bytes()).unwrap();
+        r.failed_at(11, "boom").unwrap();
+        assert!(matches!(r.finish(Outcome::Failed), Err(Error::SecretInCast { .. })));
     }
 }
