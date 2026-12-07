@@ -7,6 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 serde_json = "1"
+vt100 = "0.18.1"
 
 [dev-dependencies]
 # The dogfood harness (tests/recording.rs) runs gherkin with the runner

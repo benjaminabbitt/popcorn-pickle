@@ -728,6 +728,23 @@ mod tests {
     }
 
     #[test]
+    fn test_a_secret_a_session_draws_in_pieces_by_moving_the_cursor_yields_no_cast() {
+        // No read holds the secret in one run, so nothing is redacted; the
+        // screen shows it whole.
+        let mut r = Recorder::new(scenario(), steps());
+        r.secret(CANARY).unwrap();
+        r.terminal_size(80, 24);
+        r.session_output(11, secs(0.0), b"\x1b[2J\x1b[1;17H23456789").unwrap();
+        r.session_output(11, secs(0.1), b"\x1b[1;9Hecret-01\x1b[1;1Hcanary-s").unwrap();
+        r.session_output(11, secs(0.2), b"\x1b[2J").unwrap();
+        let result = r.finish(Outcome::Passed);
+        assert!(
+            matches!(result, Err(Error::SecretInCast { place: Place::Output(_), leak: Leak::Declared(0) })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn test_a_secret_in_a_step_label_is_redacted_and_not_counted_by_its_length() {
         let mut steps = steps();
         steps[0].text = format!("the token {CANARY}");

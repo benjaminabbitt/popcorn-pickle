@@ -11,13 +11,15 @@
 //!    fragment a secret past the redactor or reveal its length.
 //! 2. **Verification**, fail-closed: the built cast is scanned as a whole
 //!    (its output reassembled across events, with and without terminal
-//!    control sequences; every marker label; the title and header fields;
-//!    its path; and the rendered asciicast text). If any declared secret, a
-//!    long fragment of one, or a token-shaped string ([`TOKEN_PATTERNS`])
-//!    is found, there is no cast: the caller gets the [`Place`] and the
-//!    [`Leak`] kind, never the text that matched.
+//!    control sequences; every screen that output draws, played through a
+//!    terminal emulator at the cast's size; every marker label; the title
+//!    and header fields; its path; and the rendered asciicast text). If any
+//!    declared secret, a long fragment of one, or a token-shaped string
+//!    ([`TOKEN_PATTERNS`]) is found, there is no cast: the caller gets the
+//!    [`Place`] and the [`Leak`] kind, never the text that matched.
 
 use crate::cast::{Cast, Kind};
+use std::collections::HashSet;
 use std::fmt;
 
 /// What a redacted secret becomes. Fixed: it says nothing about the
@@ -76,8 +78,9 @@ pub enum Place {
     Description,
     /// The label of the marker at this event index.
     Marker(usize),
-    /// The output, reassembled across events; the event index where the
-    /// match begins.
+    /// The output: reassembled across events, the event index where the
+    /// match begins; or on a screen the output draws, the event during
+    /// which it was there.
     Output(usize),
     /// The path the cast would be written at.
     Path,
@@ -135,11 +138,75 @@ pub(crate) enum Refused {
 struct Secret {
     /// Encodings to redact and to look for: the raw value first.
     forms: Vec<String>,
-    /// Windows of [`FRAGMENT_CHARS`] characters to look for.
-    fragments: Vec<String>,
+    /// Windows of `width` characters to look for ([`FRAGMENT_CHARS`], or
+    /// the whole body of a shorter secret).
+    fragments: HashSet<String>,
+    width: usize,
+    /// Every character of every form: anything found lies in a run of these.
+    alphabet: Alphabet,
+    /// The fewest characters anything looked for has.
+    shortest: usize,
     /// The value as [`crate::sink`]'s path slug would spell it, if long
     /// enough to look for.
     slug: Option<String>,
+}
+
+/// A set of characters, quick to test.
+struct Alphabet {
+    ascii: [bool; 128],
+    other: Vec<char>,
+}
+
+impl Alphabet {
+    fn of<'a>(texts: impl IntoIterator<Item = &'a str>) -> Alphabet {
+        let mut alphabet = Alphabet { ascii: [false; 128], other: Vec::new() };
+        for c in texts.into_iter().flat_map(str::chars) {
+            match usize::try_from(u32::from(c)) {
+                Ok(i) if i < 128 => alphabet.ascii[i] = true,
+                _ if !alphabet.other.contains(&c) => alphabet.other.push(c),
+                _ => {}
+            }
+        }
+        alphabet
+    }
+
+    fn has(&self, c: char) -> bool {
+        match usize::try_from(u32::from(c)) {
+            Ok(i) if i < 128 => self.ascii[i],
+            _ => self.other.contains(&c),
+        }
+    }
+
+    /// The byte ranges of `text` made only of this alphabet's characters,
+    /// `min` or more of them. Anything of `min` or more characters spelled
+    /// in this alphabet lies within one.
+    fn runs(&self, text: &str, min: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let (mut start, mut count) = (0, 0);
+        for (at, c) in text.char_indices() {
+            if self.has(c) {
+                if count == 0 {
+                    start = at;
+                }
+                count += 1;
+            } else {
+                if count >= min {
+                    runs.push((start, at));
+                }
+                count = 0;
+            }
+        }
+        if count >= min {
+            runs.push((start, text.len()));
+        }
+        runs
+    }
+}
+
+/// The characters of every token shape: [`TOKEN_PATTERNS`]' prefixes are
+/// spelled in it too.
+fn token_alphabet() -> Alphabet {
+    Alphabet::of(["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"])
 }
 
 /// The declared secrets. Its `Debug` shows how many, never a value.
@@ -198,15 +265,17 @@ impl Secrets {
             .find_map(|p| value.strip_prefix(p.prefix))
             .unwrap_or(value);
         let chars: Vec<char> = body.chars().collect();
+        let width = FRAGMENT_CHARS.min(chars.len());
         let fragments = if chars.len() < MIN_SECRET_CHARS {
-            Vec::new()
+            HashSet::new()
         } else {
-            let width = FRAGMENT_CHARS.min(chars.len());
             chars.windows(width).map(|w| w.iter().collect()).collect()
         };
         let slug = crate::sink::slug(value);
         let slug = (slug.chars().count() >= MIN_SECRET_CHARS).then_some(slug);
-        self.declared.push(Secret { forms: unique, fragments, slug });
+        let alphabet = Alphabet::of(unique.iter().map(String::as_str));
+        let shortest = unique.iter().map(|f| f.chars().count()).chain([width]).min().unwrap_or(width);
+        self.declared.push(Secret { forms: unique, fragments, width, alphabet, shortest, slug });
         Ok(())
     }
 
@@ -265,34 +334,57 @@ impl Secrets {
         out
     }
 
-    /// The first leak in `text`, and the byte where it begins.
-    fn find(&self, text: &str) -> Option<(usize, Leak)> {
+    /// The first leak in `text`, and the byte where it begins: each
+    /// declared secret in turn (any of its forms, then the earliest
+    /// fragment), then a token shape. Only runs of a secret's own
+    /// characters, long enough to hold one, are searched for it.
+    pub(crate) fn find(&self, text: &str) -> Option<(usize, Leak)> {
         for (i, secret) in self.declared.iter().enumerate() {
+            let runs = secret.alphabet.runs(text, secret.shortest);
             for form in &secret.forms {
-                if let Some(at) = text.find(form.as_str()) {
-                    return Some((at, Leak::Declared(i)));
+                for &(start, end) in &runs {
+                    if let Some(at) = text[start..end].find(form.as_str()) {
+                        return Some((start + at, Leak::Declared(i)));
+                    }
                 }
             }
-            for fragment in &secret.fragments {
-                if let Some(at) = text.find(fragment.as_str()) {
-                    return Some((at, Leak::Fragment(i)));
+            if secret.fragments.is_empty() {
+                continue;
+            }
+            for &(start, end) in &runs {
+                // Every character boundary, the end included: a window of
+                // `n` characters from boundary `k` ends at boundary `k + n`.
+                let run = &text[start..end];
+                let bounds: Vec<usize> = run.char_indices().map(|(at, _)| at).chain([run.len()]).collect();
+                for w in bounds.windows(secret.width + 1) {
+                    if secret.fragments.contains(&run[w[0]..w[secret.width]]) {
+                        return Some((start + w[0], Leak::Fragment(i)));
+                    }
                 }
             }
         }
         find_token(text)
     }
+
+    /// Whether a declared form has a space in it: then text erased to
+    /// blanks can make one.
+    pub(crate) fn has_space(&self) -> bool {
+        self.declared.iter().any(|s| s.forms.iter().any(|f| f.contains(' ')))
+    }
 }
 
 /// The first token-shaped string in `text`.
 fn find_token(text: &str) -> Option<(usize, Leak)> {
+    let shortest = TOKEN_PATTERNS.iter().map(|p| p.prefix.len() + p.min_tail).min().unwrap_or(0);
+    let runs = token_alphabet().runs(text, shortest);
     for pattern in TOKEN_PATTERNS {
-        for (at, _) in text.match_indices(pattern.prefix) {
-            let tail = text[at + pattern.prefix.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .count();
-            if tail >= pattern.min_tail {
-                return Some((at, Leak::Token(pattern.name)));
+        for &(start, end) in &runs {
+            let run = &text[start..end];
+            for (at, _) in run.match_indices(pattern.prefix) {
+                // The run ends where token characters do.
+                if run[at + pattern.prefix.len()..].len() >= pattern.min_tail {
+                    return Some((start + at, Leak::Token(pattern.name)));
+                }
             }
         }
     }
@@ -387,8 +479,17 @@ fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
     out
 }
 
+/// The first leak in the output's bytes, reassembled across events (as
+/// recorded, and with escape sequences and control characters dropped),
+/// and the event where it begins.
+fn in_output_bytes(cast: &Cast, secrets: &Secrets) -> Option<(usize, Leak)> {
+    let (raw, seen) = reassemble(cast);
+    [raw, seen].into_iter().find_map(|joined| secrets.find(&joined.text).map(|(at, leak)| (joined.owner[at], leak)))
+}
+
 /// Fail-closed: `Ok` only if no declared secret, fragment of one, or
-/// token-shaped string is anywhere in `cast`.
+/// token-shaped string is anywhere in `cast`, nor on any screen its output
+/// draws.
 pub(crate) fn verify(cast: &Cast, secrets: &Secrets) -> Result<(), (Place, Leak)> {
     let mut fields = vec![
         (Place::Title, cast.title.as_str()),
@@ -409,11 +510,14 @@ pub(crate) fn verify(cast: &Cast, secrets: &Secrets) -> Result<(), (Place, Leak)
             return Err((place, leak));
         }
     }
-    let (raw, seen) = reassemble(cast);
-    for joined in [raw, seen] {
-        if let Some((at, leak)) = secrets.find(&joined.text) {
-            return Err((Place::Output(joined.owner[at]), leak));
-        }
+    if let Some((event, leak)) = in_output_bytes(cast, secrets) {
+        return Err((Place::Output(event), leak));
+    }
+    // What a terminal draws from those bytes, screen by screen: text the
+    // bytes never hold in one run (drawn out of order, over a typo, across
+    // frames) can still be on screen at once.
+    if let Some((event, leak)) = crate::screen::find(cast, secrets) {
+        return Err((Place::Output(event), leak));
     }
     // The file name is the scenario name slugged: lower-cased, with
     // punctuation collapsed, which can spell a secret the name did not.
@@ -804,5 +908,110 @@ mod tests {
             assert_eq!(out.len(), chunks.len());
             assert_eq!(out.concat(), s.redact(&text), "{chunks:?}");
         }
+    }
+
+    // --- what a terminal draws ---
+
+    /// CANARY in three pieces of 8: none is a fragment, so no piece alone,
+    /// nor two apart, is a leak in the bytes.
+    const PIECES: [&str; 3] = ["canary-s", "ecret-01", "23456789"];
+
+    /// `outputs` leak `leak` at event `event` on screen, and the bytes
+    /// alone, as the byte check reads them, hold no leak. A line is read
+    /// before anything on it is overwritten or erased: a secret drawn whole
+    /// by then is named as declared, one read in part as a fragment.
+    fn on_screen_only(outputs: &[&str], s: &Secrets, event: usize, leak: Leak) {
+        let c = cast(outputs);
+        assert_eq!(in_output_bytes(&c, s), None, "the bytes alone: {outputs:?}");
+        assert_eq!(verify(&c, s), Err((Place::Output(event), leak)), "{outputs:?}");
+    }
+
+    #[test]
+    fn test_a_secret_drawn_out_of_order_by_moving_the_cursor_fails() {
+        let [a, b, c] = PIECES;
+        let drawn = format!("\u{1b}[1;17H{c}\u{1b}[1;9H{b}\u{1b}[1;1H{a}\r\n");
+        on_screen_only(&[&drawn], &secrets(&[CANARY]), 1, Leak::Declared(0));
+    }
+
+    #[test]
+    fn test_a_secret_split_by_colour_codes_fails_as_the_terminal_parses_them() {
+        let [a, b, c] = PIECES;
+        // Plain SGR codes between the pieces: the bytes with escapes dropped
+        // already hold the secret, and the screen does too.
+        let plain = format!("{a}\u{1b}[31m{b}\u{1b}[0m{c}\r\n");
+        assert_eq!(in_output_bytes(&cast(&[&plain]), &secrets(&[CANARY])), Some((1, Leak::Declared(0))));
+        // An SGR cut short by the next one's ESC: a terminal drops the
+        // first and acts on the second, where a byte scan reads on.
+        let cut = format!("{a}\u{1b}[31\u{1b}[1m{b}\u{1b}[0\u{1b}[m{c}\r\n");
+        on_screen_only(&[&cut], &secrets(&[CANARY]), 1, Leak::Declared(0));
+    }
+
+    #[test]
+    fn test_a_secret_drawn_across_two_frames_fails_at_the_frame_that_completes_it() {
+        let [a, b, c] = PIECES;
+        let first = format!("{a}\u{1b}[2;1Hloading");
+        let second = format!("\u{1b}[1;17H{c}\u{1b}[1;9H{b}");
+        on_screen_only(&[&first, &second], &secrets(&[CANARY]), 2, Leak::Declared(0));
+        assert_eq!(verify(&cast(&[&first]), &secrets(&[CANARY])), Ok(()));
+    }
+
+    #[test]
+    fn test_a_secret_redrawn_over_an_erased_typo_fails() {
+        // As a line editor corrects a typo: back over it, clear to the end
+        // of the line, go on.
+        let [a, b, c] = PIECES;
+        let typed = format!("{a}X\u{8}\u{1b}[K{b}X\u{8}\u{1b}[K{c}\r\n");
+        on_screen_only(&[&typed], &secrets(&[CANARY]), 1, Leak::Fragment(0));
+    }
+
+    #[test]
+    fn test_a_secret_on_screen_only_between_two_frames_fails() {
+        // Drawn and erased within one event: no frame ends on it, but a
+        // player can be stepped through the cast's bytes.
+        let [a, b, c] = PIECES;
+        let flashed = format!("\u{1b}[1;17H{c}\u{1b}[1;9H{b}\u{1b}[1;1H{a}\r\u{1b}[2K");
+        on_screen_only(&[&flashed], &secrets(&[CANARY]), 1, Leak::Declared(0));
+        // Or printed over, not erased.
+        let overprinted = format!("\u{1b}[1;17H{c}\u{1b}[1;9H{b}\u{1b}[1;1H{a}\r{}", "x".repeat(24));
+        on_screen_only(&[&overprinted], &secrets(&[CANARY]), 1, Leak::Declared(0));
+    }
+
+    #[test]
+    fn test_a_secret_with_a_space_made_by_erasing_a_character_fails() {
+        // A blank cell reads as a space, so erasing can make such a secret.
+        let drawn = "Zq9xYK2wP\u{1b}[1;5H\u{1b}[1X\r\n";
+        on_screen_only(&[drawn], &secrets(&["Zq9x K2wP"]), 1, Leak::Declared(0));
+    }
+
+    #[test]
+    fn test_an_undeclared_token_drawn_out_of_order_fails() {
+        let (prefix, tail) = TOKEN.split_at("sk-ant-".len());
+        let drawn = format!("\u{1b}[1;8H{tail}\u{1b}[1;1H{prefix}\r\n");
+        on_screen_only(&[&drawn], &Secrets::default(), 1, Leak::Token("anthropic"));
+    }
+
+    #[test]
+    fn test_a_secret_reaching_the_right_edge_runs_on_into_the_next_row() {
+        // 100 columns: the first piece ends at the edge, the rest is
+        // placed at the next row's start, as a wrapped line reads.
+        let [a, b, c] = PIECES;
+        let drawn = format!("\u{1b}[2;9H{c}\u{1b}[2;1H{b}\u{1b}[1;93H{a}");
+        on_screen_only(&[&drawn], &secrets(&[CANARY]), 1, Leak::Fragment(0));
+    }
+
+    #[test]
+    fn test_a_full_screen_program_that_never_shows_a_secret_verifies() {
+        // Cursor moves, colours, clears, a spinner, the marker and a mask;
+        // the secret's pieces shown one at a time, never together.
+        let [a, b, c] = PIECES;
+        let frames = [
+            "\u{1b}[?25l\u{1b}[2J\u{1b}[H\u{1b}[1;32m✓\u{1b}[0m token: \u{1b}[1;20H«redacted»".to_string(),
+            "\u{1b}[2;1Husing sk-ant-oat01-… from the environment".to_string(), // gitleaks:allow
+            "\u{1b}[3;1H⠋ loading\r⠙ loading\r\u{1b}[K".to_string(),
+            format!("\u{1b}[4;1H{a}\r\u{1b}[K(1/3)\r\u{1b}[K{b}\r\u{1b}[K(2/3)\r\u{1b}[K{c}\r\u{1b}[K"),
+            "\u{1b}[?1049h\u{1b}[Hfull screen\u{1b}[?1049l\u{1b}[?25h\r\n".to_string(),
+        ];
+        let refs: Vec<&str> = frames.iter().map(String::as_str).collect();
+        assert_eq!(verify(&cast(&refs), &secrets(&[CANARY, TOKEN])), Ok(()));
     }
 }

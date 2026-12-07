@@ -14,5 +14,6 @@
 pub mod capture;
 pub mod cast;
 pub mod secret;
+mod screen;
 pub mod sink;
 pub mod timing;
