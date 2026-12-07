@@ -5,7 +5,8 @@
 //! step's command, the output it printed) and [`capture::Recorder::finish`]
 //! yields no cast for a scenario that did not pass. Nothing here runs a
 //! command or invents output; timing alone is synthesised, because a test
-//! run is instant.
+//! run is instant. Declared secrets are removed, and a cast that could
+//! contain a secret is never produced ([`secret`]).
 
 pub mod capture;
 pub mod cast;

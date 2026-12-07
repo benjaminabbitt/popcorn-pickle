@@ -4,7 +4,7 @@
 //! environment, an API key). Two layers keep one out of a cast:
 //!
 //! 1. **Redaction**, at the boundary: every declared secret, in each
-//!    encoding listed by [`Secrets::add`], is replaced by the fixed
+//!    encoding listed in the README (raw, JSON-escaped, base64), is replaced by the fixed
 //!    [`REDACTED`] marker in every input, output, step label and scenario
 //!    field before any timing is synthesised. Keystroke splitting, line
 //!    pacing and dwell are computed from redacted text, so none of them can
